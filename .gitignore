@@ -14,3 +14,4 @@ models/*.onnx
 .Rhistory
 .RData
 !**/.gitkeep
+moddels/test-images/*
