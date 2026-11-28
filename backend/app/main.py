@@ -6,20 +6,25 @@ Run from the project root, with the venv active:
 Then open in the browser:
     http://127.0.0.1:8000/docs      <- interactive page to try every endpoint
 
-This first version has no driver/session endpoints yet. It only checks that
-the server runs and that it can reach the database.
+Endpoints so far:
+    /, /health, /health/db     is the API (and the database) working?
+    /drivers ...               create, list, view, edit, deactivate drivers
 """
 
 from fastapi import FastAPI, HTTPException
 from sqlalchemy import text
 
 from backend.app.database import engine
+from backend.app.routers import drivers
 
 app = FastAPI(
     title="Driver Monitoring System API",
     description="Backend for drivers, face enrollment, sessions and behavior events.",
-    version="0.1.0",
+    version="0.2.0",
 )
+
+# Each router adds a group of endpoints (see backend/app/routers/)
+app.include_router(drivers.router)
 
 
 @app.get("/", tags=["General"])
