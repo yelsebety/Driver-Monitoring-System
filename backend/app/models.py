@@ -1,4 +1,3 @@
-
 """SQLAlchemy models matching the existing Neon PostgreSQL schema."""
 
 import uuid
@@ -293,4 +292,5 @@ class User(Base):
             "role IN ('admin', 'observer')",
             name="valid_user_role",
         ),
+        Index("idx_users_email", "email"),
     )
