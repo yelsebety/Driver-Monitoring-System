@@ -1,33 +1,24 @@
 
 import cv2
-import numpy as np
-import sys
 from pathlib import Path
 
-
-# Project paths
 PROJECT_ROOT = Path(__file__).resolve().parent
 
-YUNET_MODEL = (
-    PROJECT_ROOT / "models" / "face_detection_yunet_2023mar.onnx"
-)
+YUNET_MODEL = PROJECT_ROOT / "models/face_detection_yunet_2023mar.onnx"
+SFACE_MODEL = PROJECT_ROOT / "models/face_recognition_sface_2021dec.onnx"
 
-SFACE_MODEL = (
-    PROJECT_ROOT / "models" / "face_recognition_sface_2021dec.onnx"
-)
+IMAGE_DIR = PROJECT_ROOT / "models/test-images"
 
 
 def generate_embedding(image_path):
 
-    # 1. Load the image
     image = cv2.imread(str(image_path))
 
     if image is None:
-        raise ValueError(f"Could not read image: {image_path}")
+        raise ValueError(f"Cannot read image: {image_path}")
 
     height, width = image.shape[:2]
 
-    # 2. Load YuNet face detector
     detector = cv2.FaceDetectorYN.create(
         str(YUNET_MODEL),
         "",
@@ -39,49 +30,75 @@ def generate_embedding(image_path):
 
     detector.setInputSize((width, height))
 
-    # 3. Detect faces
     _, faces = detector.detect(image)
 
     if faces is None or len(faces) == 0:
-        print("No face detected.")
-        return None
+        raise ValueError(f"No face detected in {image_path}")
 
     if len(faces) > 1:
-        print("Multiple faces detected. Use an image with one face.")
-        return None
+        raise ValueError(f"Multiple faces detected in {image_path}")
 
-    print("Face detected successfully!")
-
-    # 4. Load SFace recognizer
     recognizer = cv2.FaceRecognizerSF.create(
         str(SFACE_MODEL),
         ""
     )
 
-    # 5. Align and crop the detected face
     aligned_face = recognizer.alignCrop(image, faces[0])
 
-    # 6. Generate facial embedding
     embedding = recognizer.feature(aligned_face)
-
-    # 7. Display results
-    print("\nRecognition results:")
-    print("Embedding shape:", embedding.shape)
-    print("Embedding dimensions:", embedding.shape[1])
-    print("First 10 values:", embedding[0][:10])
 
     return embedding
 
 
+
+def compare_faces(embedding1, embedding2):
+
+    # Create SFace recognizer
+    recognizer = cv2.FaceRecognizerSF.create(
+        str(SFACE_MODEL),
+        ""
+    )
+
+    # Compare using cosine similarity
+    cosine_score = recognizer.match(
+        embedding1,
+        embedding2,
+        cv2.FaceRecognizerSF_FR_COSINE
+    )
+
+    # Compare using L2 distance
+    l2_distance = recognizer.match(
+        embedding1,
+        embedding2,
+        cv2.FaceRecognizerSF_FR_NORM_L2
+    )
+
+    print("\nComparison results:")
+    print(f"Cosine similarity: {cosine_score:.4f}")
+    print(f"L2 distance: {l2_distance:.4f}")
+
+    if cosine_score >= 0.363:
+        print("Initial result: POSSIBLE MATCH")
+    else:
+        print("Initial result: NO MATCH")
+
+
+
 if __name__ == "__main__":
 
-    if len(sys.argv) < 2:
-        print("Usage: python test_recognition.py path/to/image.jpg")
-        sys.exit(1)
+    print("Generating first embedding...")
+    embedding1 = generate_embedding(IMAGE_DIR / "yassinphoto.jpeg")
 
-    image_path = Path(sys.argv[1])
+    print("Generating second embedding...")
+    embedding2 = generate_embedding(IMAGE_DIR / "yassin2.jpeg")
 
-    embedding = generate_embedding(image_path)
+    print("Comparing faces...")
+    compare_faces(embedding1, embedding2)
 
-    if embedding is not None:
-        print("\nEmbedding generated successfully!")
+    print("\nTesting against a different person...")
+
+    embedding3 = generate_embedding(
+        IMAGE_DIR / "aliimage.jpeg"
+    )
+
+    compare_faces(embedding1, embedding3)
