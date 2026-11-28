@@ -228,6 +228,15 @@ class BehaviorEvent(Base):
     )
 
     __table_args__ = (
+        CheckConstraint(
+            "behavior IN ('Normal', 'Drowsy', 'Distracted', "
+            "'Using Phone', 'Eating', 'Drinking')",
+            name="valid_behavior_label",
+        ),
+        CheckConstraint(
+            "confidence IS NULL OR confidence BETWEEN 0 AND 1",
+            name="valid_behavior_confidence",
+        ),
         Index(
             "idx_behavior_events_session_timestamp",
             "session_id",
