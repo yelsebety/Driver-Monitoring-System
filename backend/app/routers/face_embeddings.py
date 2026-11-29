@@ -1,5 +1,5 @@
 
-"""Face embedding endpoints: register, list and deactivate embeddings."""
+"""Face embedding endpoints: register, list, deactivate and retrieve embeddings for recognition."""
 
 import uuid
 
@@ -12,6 +12,7 @@ from backend.app.models import Driver, FaceEmbedding
 from backend.app.schemas import (
     FaceEmbeddingCreate,
     FaceEmbeddingRead,
+    FaceEmbeddingVectorRead,
 )
 
 router = APIRouter(tags=["Face Embeddings"])
@@ -59,7 +60,7 @@ def create_face_embedding(
 
 
 # ---------------------------------------------------------------------------
-# List a driver's face embeddings
+# List a driver's face embeddings (metadata only)
 # ---------------------------------------------------------------------------
 
 @router.get(
@@ -118,3 +119,32 @@ def deactivate_face_embedding(
         db.refresh(embedding)
 
     return embedding
+
+
+# ---------------------------------------------------------------------------
+# Get active embeddings for facial recognition
+# ---------------------------------------------------------------------------
+
+@router.get(
+    "/face-embeddings/recognition",
+    response_model=list[FaceEmbeddingVectorRead],
+)
+def get_recognition_embeddings(
+    db: Session = Depends(get_db),
+):
+    """Return active embeddings belonging to active drivers.
+
+    Intended for the facial recognition service.
+    """
+
+    query = (
+        select(FaceEmbedding)
+        .join(Driver, FaceEmbedding.driver_id == Driver.driver_id)
+        .where(
+            FaceEmbedding.is_active.is_(True),
+            Driver.is_active.is_(True),
+        )
+        .order_by(FaceEmbedding.driver_id)
+    )
+
+    return db.execute(query).scalars().all()
