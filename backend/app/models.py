@@ -156,6 +156,15 @@ class MonitoringSession(Base):
 
     termination_reason: Mapped[str | None] = mapped_column(String(100))
 
+    # Who drove: 'recognized' by face, confirmed 'manual'ly, or 'unknown'.
+    # An unknown session has no driver_id, so it never mixes into a driver's history.
+    identity_status: Mapped[str] = mapped_column(
+        String(20), nullable=False, server_default="unknown"
+    )
+
+    # How similar the face was to the enrolled driver (SFace cosine score)
+    recognition_score: Mapped[float | None] = mapped_column(Float)
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -181,6 +190,20 @@ class MonitoringSession(Base):
         CheckConstraint(
             "ended_at IS NULL OR ended_at >= started_at",
             name="valid_session_times",
+        ),
+        CheckConstraint(
+            "identity_status IN ('recognized', 'unknown', 'manual')",
+            name="valid_identity_status",
+        ),
+        CheckConstraint(
+            "termination_reason IS NULL OR termination_reason IN "
+            "('manual_stop', 'face_missing_timeout', 'camera_failure', "
+            "'system_interruption', 'other')",
+            name="valid_termination_reason",
+        ),
+        CheckConstraint(
+            "recognition_score IS NULL OR recognition_score BETWEEN -1 AND 1",
+            name="valid_recognition_score",
         ),
         Index("idx_sessions_driver_started", "driver_id", "started_at"),
     )

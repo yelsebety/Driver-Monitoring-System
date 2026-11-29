@@ -1,0 +1,204 @@
+"""Session and behavior-event endpoints.
+
+Used by the CAMERA PROGRAM:
+    POST /sessions/start                start a session
+    POST /sessions/{session_id}/events  save a batch of behavior events
+    POST /sessions/{session_id}/stop    end the session, with a reason
+
+Used by the DASHBOARD:
+    GET  /sessions/{session_id}         one session + a summary of its events
+    GET  /sessions/{session_id}/events  the session's events, in time order
+    GET  /drivers/{driver_id}/sessions  one driver's session history
+"""
+
+import re
+import uuid
+from datetime import datetime, timezone
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import func, insert, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from backend.app.database import get_db
+from backend.app.models import BehaviorEvent, Driver, MonitoringSession
+from backend.app.schemas import (
+    EventBatch,
+    EventBatchResult,
+    EventRead,
+    SessionDetail,
+    SessionRead,
+    SessionStart,
+    SessionStop,
+)
+
+router = APIRouter(tags=["Sessions"])
+
+# A session stopped for one of these reasons did not end normally
+INTERRUPTED_REASONS = {"camera_failure", "system_interruption"}
+
+
+def _get_session_or_404(db: Session, session_id: uuid.UUID) -> MonitoringSession:
+    session = db.get(MonitoringSession, session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="Session not found")
+    return session
+
+
+def _next_session_code(db: Session) -> str:
+    """Continues the CSV numbering: S01, S02 ... S21 -> the next one is S22."""
+    codes = db.execute(select(MonitoringSession.session_code)).scalars().all()
+    numbers = [int(m.group(1)) for c in codes if (m := re.fullmatch(r"S(\d+)", c))]
+    return f"S{(max(numbers, default=0) + 1):02d}"
+
+
+# ---------------------------------------------------------------------------
+# Camera program
+# ---------------------------------------------------------------------------
+@router.post("/sessions/start", response_model=SessionRead,
+             status_code=status.HTTP_201_CREATED)
+def start_session(data: SessionStart, db: Session = Depends(get_db)):
+    """Starts a session.
+
+    - identity_status 'recognized' or 'manual': driver_id is required, and the
+      driver must exist and be active.
+    - identity_status 'unknown': driver_id must be empty, so an unknown person
+      never ends up in a registered driver's history.
+    """
+    if data.identity_status == "unknown":
+        if data.driver_id is not None:
+            raise HTTPException(status_code=422,
+                                detail="An 'unknown' session cannot have a driver_id")
+    else:
+        if data.driver_id is None:
+            raise HTTPException(status_code=422,
+                                detail=f"driver_id is required when identity_status "
+                                       f"is '{data.identity_status}'")
+        driver = db.get(Driver, data.driver_id)
+        if driver is None:
+            raise HTTPException(status_code=404, detail="Driver not found")
+        if not driver.is_active:
+            raise HTTPException(status_code=409, detail="Driver is deactivated")
+
+    # Two programs could pick the same next code at the same moment: retry if so
+    for _ in range(3):
+        session = MonitoringSession(
+            session_code=_next_session_code(db),
+            driver_id=data.driver_id,
+            identity_status=data.identity_status,
+            recognition_score=data.recognition_score,
+            status="running",
+        )
+        if data.started_at is not None:
+            session.started_at = data.started_at
+        db.add(session)
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            continue
+        db.refresh(session)
+        return session
+    raise HTTPException(status_code=409, detail="Could not create a unique session code, "
+                                                "please try again")
+
+
+@router.post("/sessions/{session_id}/events", response_model=EventBatchResult,
+             status_code=status.HTTP_201_CREATED)
+def add_events(session_id: uuid.UUID, batch: EventBatch, db: Session = Depends(get_db)):
+    """Saves a batch of behavior events (up to 500 at once).
+
+    The camera program should send events every few seconds in a batch,
+    not one request per camera frame."""
+    session = _get_session_or_404(db, session_id)
+    if session.status != "running":
+        raise HTTPException(status_code=409,
+                            detail=f"Session is {session.status}; events can only be "
+                                   f"added to a running session")
+
+    rows = [{"session_id": session_id, **event.model_dump()} for event in batch.events]
+    db.execute(insert(BehaviorEvent), rows)      # one INSERT for the whole batch
+    db.commit()
+    return EventBatchResult(session_id=session_id, inserted=len(rows))
+
+
+@router.post("/sessions/{session_id}/stop", response_model=SessionRead)
+def stop_session(session_id: uuid.UUID, data: SessionStop, db: Session = Depends(get_db)):
+    """Ends a session and saves why it ended.
+
+    camera_failure / system_interruption -> status 'interrupted'
+    any other reason                    -> status 'completed'"""
+    session = _get_session_or_404(db, session_id)
+    if session.status != "running":
+        raise HTTPException(status_code=409, detail=f"Session is already {session.status}")
+
+    ended_at = data.ended_at or datetime.now(timezone.utc)
+    if ended_at < session.started_at:
+        raise HTTPException(status_code=422, detail="ended_at is before started_at")
+
+    session.ended_at = ended_at
+    session.duration_seconds = int((ended_at - session.started_at).total_seconds())
+    session.termination_reason = data.termination_reason
+    session.status = ("interrupted" if data.termination_reason in INTERRUPTED_REASONS
+                      else "completed")
+    db.commit()
+    db.refresh(session)
+    return session
+
+
+# ---------------------------------------------------------------------------
+# Dashboard
+# ---------------------------------------------------------------------------
+@router.get("/sessions/{session_id}", response_model=SessionDetail)
+def get_session(session_id: uuid.UUID, db: Session = Depends(get_db)):
+    """One session, with the driver's name and a count of each behavior."""
+    session = _get_session_or_404(db, session_id)
+
+    counts = db.execute(
+        select(BehaviorEvent.behavior, func.count())
+        .where(BehaviorEvent.session_id == session_id)
+        .group_by(BehaviorEvent.behavior)
+    ).all()
+    alerts = db.execute(
+        select(func.count())
+        .where(BehaviorEvent.session_id == session_id,
+               BehaviorEvent.alert_triggered.is_(True))
+    ).scalar_one()
+
+    detail = SessionDetail.model_validate(session)
+    detail.driver_name = session.driver.full_name if session.driver else None
+    detail.behavior_counts = {behavior: n for behavior, n in counts}
+    detail.event_count = sum(detail.behavior_counts.values())
+    detail.alert_count = alerts
+    return detail
+
+
+@router.get("/sessions/{session_id}/events", response_model=list[EventRead])
+def list_session_events(
+    session_id: uuid.UUID,
+    limit: int = Query(1000, ge=1, le=10000),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+):
+    """The session's events in time order (use limit/offset for long sessions)."""
+    _get_session_or_404(db, session_id)
+    return db.execute(
+        select(BehaviorEvent)
+        .where(BehaviorEvent.session_id == session_id)
+        .order_by(BehaviorEvent.timestamp, BehaviorEvent.event_id)
+        .limit(limit)
+        .offset(offset)
+    ).scalars().all()
+
+
+@router.get("/drivers/{driver_id}/sessions", response_model=list[SessionRead],
+            tags=["Drivers"])
+def list_driver_sessions(driver_id: uuid.UUID, db: Session = Depends(get_db)):
+    """A driver's sessions, newest first."""
+    if db.get(Driver, driver_id) is None:
+        raise HTTPException(status_code=404, detail="Driver not found")
+    return db.execute(
+        select(MonitoringSession)
+        .where(MonitoringSession.driver_id == driver_id)
+        .order_by(MonitoringSession.started_at.desc())
+    ).scalars().all()

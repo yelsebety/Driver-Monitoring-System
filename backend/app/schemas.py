@@ -10,8 +10,16 @@ response.
 
 import uuid
 from datetime import datetime
+from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    EmailStr,
+    Field,
+    field_validator,
+)
 
 
 def _clean_email(value):
@@ -77,3 +85,91 @@ class DriverRead(BaseModel):
     is_active: bool
     created_at: datetime
     updated_at: datetime
+
+# ---------------------------------------------------------------------------
+# Sessions and behavior events
+# ---------------------------------------------------------------------------
+# Timestamps must include the time zone (e.g. "2026-11-29T22:30:00+02:00"),
+# so a time from Cairo is never mistaken for UTC.
+
+Behavior = Literal["Normal", "Drowsy", "Distracted", "Using Phone", "Eating", "Drinking"]
+IdentityStatus = Literal["recognized", "unknown", "manual"]
+TerminationReason = Literal[
+    "manual_stop", "face_missing_timeout", "camera_failure", "system_interruption", "other"
+]
+
+MAX_EVENTS_PER_BATCH = 500
+
+
+class SessionStart(BaseModel):
+    """What the camera program sends to START a session (POST /sessions/start)."""
+    identity_status: IdentityStatus = Field(
+        description="'recognized' by face, 'manual' (a person chose the driver) or 'unknown'")
+    driver_id: uuid.UUID | None = Field(
+        default=None, description="Required unless identity_status is 'unknown'")
+    recognition_score: float | None = Field(default=None, ge=-1, le=1)
+    started_at: AwareDatetime | None = Field(
+        default=None, description="Leave empty to use the server's current time")
+
+
+class SessionStop(BaseModel):
+    """What the camera program sends to STOP a session (POST /sessions/{id}/stop)."""
+    termination_reason: TerminationReason
+    ended_at: AwareDatetime | None = Field(
+        default=None, description="Leave empty to use the server's current time")
+
+
+class EventIn(BaseModel):
+    """One behavior event: the same information as one CSV row."""
+    timestamp: AwareDatetime
+    behavior: Behavior
+    ear: float | None = Field(default=None, ge=0)
+    head_pose: str | None = Field(default=None, max_length=50)
+    confidence: float | None = Field(default=None, ge=0, le=1)
+    alert_triggered: bool = False
+
+
+class EventBatch(BaseModel):
+    """Several events sent together (POST /sessions/{id}/events)."""
+    events: list[EventIn] = Field(min_length=1, max_length=MAX_EVENTS_PER_BATCH)
+
+
+class EventBatchResult(BaseModel):
+    session_id: uuid.UUID
+    inserted: int
+
+
+class EventRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    event_id: int
+    timestamp: datetime
+    behavior: str
+    ear: float | None
+    head_pose: str | None
+    confidence: float | None
+    alert_triggered: bool
+
+
+class SessionRead(BaseModel):
+    """A session as the API returns it."""
+    model_config = ConfigDict(from_attributes=True)
+
+    session_id: uuid.UUID
+    session_code: str
+    driver_id: uuid.UUID | None
+    identity_status: str
+    recognition_score: float | None
+    started_at: datetime
+    ended_at: datetime | None
+    duration_seconds: int | None
+    status: str
+    termination_reason: str | None
+
+
+class SessionDetail(SessionRead):
+    """One session plus a short summary of its events (GET /sessions/{id})."""
+    driver_name: str | None = None
+    event_count: int = 0
+    alert_count: int = 0
+    behavior_counts: dict[str, int] = {}
