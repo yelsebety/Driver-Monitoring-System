@@ -202,3 +202,52 @@ class DriverStatistics(BaseModel):
     total_alerts: int
     behavior_counts: dict[str, int]
     sessions: list[SessionSummary]        # newest first
+
+# ---------------------------------------------------------------------------
+# Face embeddings
+# ---------------------------------------------------------------------------
+
+CaptureMethod = Literal["photo_upload", "live_scan"]
+
+
+class FaceEmbeddingCreate(BaseModel):
+    """Data sent to register a generated face embedding."""
+
+    
+    embedding: list[float] = Field(
+        min_length=128,
+        max_length=128,
+        description="SFace 128-dimensional face embedding",
+    )
+    model_name: str = Field(
+        default="OpenCV SFace",
+        min_length=1,
+        max_length=100,
+    )
+    capture_method: CaptureMethod
+
+    @field_validator("embedding")
+    @classmethod
+    def validate_embedding(cls, values: list[float]) -> list[float]:
+        if not all(math.isfinite(value) for value in values):
+            raise ValueError("Embedding values must be finite numbers")
+        return values
+
+
+class FaceEmbeddingRead(BaseModel):
+    """Metadata returned when listing face embeddings."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    embedding_id: uuid.UUID
+    driver_id: uuid.UUID
+    model_name: str
+    capture_method: str
+    is_active: bool
+    created_at: datetime
+
+
+class FaceEmbeddingVectorRead(FaceEmbeddingRead):
+    """Embedding data returned for the recognition service."""
+
+    embedding: list[float]
