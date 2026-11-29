@@ -5,9 +5,11 @@
 #   shiny::runApp("frontend", launch.browser = TRUE)
 #
 # Tabs
-#   Live Monitor     - reads the newest data/sessions/Sxx_events.csv every second,
-#                      so it shows the driver's state while `python -m backend.main` runs
-#   Overview         - the 6 analysis charts, for the sessions you tick
+# Data: from the database through FastAPI (uvicorn must run). If the API does not
+# answer, every tab falls back to the CSV files in data/sessions automatically.
+#   Live Monitor     - the newest session, refreshed every second, while
+#                      `python -m backend.main` runs
+#   Overview         - the 6 analysis charts, for the driver and sessions you pick
 #   Statistics       - results of scripts/run_statistics.R (+ a button to re-run it)
 #   Session Explorer - one session as a timeline and a table
 #   Drivers          - registered drivers, from the database (needs uvicorn running)
@@ -28,6 +30,7 @@ OUTPUT_DIR <- file.path(ROOT, "analysis", "output")
 source(file.path(ROOT, "frontend", "utils", "data_loader.R"))
 source(file.path(ROOT, "frontend", "utils", "plots.R"))
 source(file.path(ROOT, "frontend", "R", "api.R"))
+source(file.path(ROOT, "frontend", "R", "data_source.R"))
 
 BEHAVIORS <- c("Normal", "Drowsy", "Distracted", "Using Phone", "Eating", "Drinking")
 BEHAVIOR_COLORS <- c(Normal = "#2e7d32", Drowsy = "#c62828", Distracted = "#ef6c00",
@@ -37,9 +40,19 @@ BEHAVIOR_COLORS <- c(Normal = "#2e7d32", Drowsy = "#c62828", Distracted = "#ef6c
 color_for <- function(behavior, default = "#37474f") {
   if (behavior %in% names(BEHAVIOR_COLORS)) BEHAVIOR_COLORS[[behavior]] else default
 }
+# All sessions: from the database if the API answers, otherwise the CSV files
 load_sessions_safe <- function() {
-  tryCatch(add_derived(load_all_sessions(SESSIONS_DIR)),
-           error = function(e) NULL)
+  tryCatch({
+    raw <- load_dms_data(sessions_dir = SESSIONS_DIR)
+    df <- add_derived(raw)
+    attr(df, "source") <- attr(raw, "source")
+    df
+  }, error = function(e) NULL)
+}
+
+source_label <- function(df) {
+  if (identical(attr(df, "source"), "database")) "Data: database (Neon)"
+  else "Data: CSV files (API not reachable)"
 }
 
 newest_session_file <- function() {
@@ -76,8 +89,8 @@ ui <- fluidPage(
     # ---- 1. Live monitor ----
     tabPanel("Live Monitor",
       br(),
-      p("Start the detector in a terminal (python -m backend.main). This page reads the newest",
-        "session file every second."),
+      p("Start the API (uvicorn) and the detector (python -m backend.main). This page shows",
+        "the newest session every second. The camera sends its events every few seconds."),
       uiOutput("live_banner"),
       uiOutput("live_cards"),
       h4("Recent events"),
@@ -90,6 +103,7 @@ ui <- fluidPage(
       fluidRow(
         column(3,
           div(class = "card",
+            selectInput("ov_driver", "Driver", choices = "All drivers"),
             checkboxGroupInput("ov_sessions", "Sessions to include", choices = NULL),
             helpText("S01-S04 were recorded before eating/drinking detection existed."),
             actionButton("ov_reload", "Reload data")
@@ -158,33 +172,78 @@ server <- function(input, output, session) {
     df <- all_data()
     req(df)
     ids <- sort(unique(df$Session_ID))
+    drivers <- sort(unique(df$Driver))
+    updateSelectInput(session, "ov_driver", choices = c("All drivers", drivers),
+                      selected = isolate(if (isTruthy(input$ov_driver) &&
+                                             input$ov_driver %in% drivers)
+                                           input$ov_driver else "All drivers"))
+    updateSelectInput(session, "se_session", choices = ids, selected = tail(ids, 1))
+  })
+
+  # The session list follows the chosen driver
+  observe({
+    df <- all_data()
+    req(df, input$ov_driver)
+    if (input$ov_driver != "All drivers") df <- df[df$Driver == input$ov_driver, ]
+    ids <- sort(unique(df$Session_ID))
     default <- setdiff(ids, c("S01", "S02", "S03", "S04"))
     if (length(default) == 0) default <- ids
     updateCheckboxGroupInput(session, "ov_sessions", choices = ids, selected = default,
                              inline = TRUE)
-    updateSelectInput(session, "se_session", choices = ids, selected = tail(ids, 1))
   })
 
   # ---------- 1. Live monitor ----------
+  # From the database (GET /live/state); from the newest CSV file if the API is off.
+  # Both give: the last row, the recent risky rows, and how old the data is.
   live_data <- reactive({
     invalidateLater(1000)
+    st <- tryCatch(api_get("live/state", query = list(recent = 30), timeout_seconds = 2),
+                   error = function(e) NULL)
+    if (!is.null(st)) {
+      if (!isTRUE(st$has_session) || length(st$recent_events) == 0) return(NULL)
+      ev <- as.data.frame(st$recent_events, stringsAsFactors = FALSE)   # newest first
+      rows <- data.frame(
+        Session_ID = st$session_code,
+        Time = format(parse_api_time(ev$timestamp), "%H:%M:%S"),
+        Behavior = ev$behavior,
+        EAR = as.numeric(ev$ear),
+        Head_Pose = ifelse(is.na(ev$head_pose), "Away", ev$head_pose),
+        Confidence = round(as.numeric(ev$confidence), 2),
+        Alert = ifelse(ev$alert_triggered, "ON", "OFF"),
+        stringsAsFactors = FALSE
+      )
+      age <- if (st$status == "running") st$seconds_since_last_event else Inf
+      return(list(rows = rows, age = age, source = "database",
+                  where = paste0(st$session_code,
+                                 if (!is.null(st$driver_name)) paste0(", ", st$driver_name) else ""),
+                  updated = format(parse_api_time(st$last_event_at), "%H:%M:%S")))
+    }
     path <- newest_session_file()
     if (is.null(path)) return(NULL)
     df <- tryCatch(read.csv(path, stringsAsFactors = FALSE), error = function(e) NULL)
     if (is.null(df) || nrow(df) == 0) return(NULL)
-    list(df = df, path = path, modified = file.info(path)$mtime)
+    df <- df[rev(seq_len(nrow(df))), ]                                      # newest first
+    rows <- data.frame(Session_ID = df$Session_ID, Time = substr(df$Timestamp, 12, 19),
+                       Behavior = df$Behavior, EAR = df$EAR, Head_Pose = df$Head_Pose,
+                       Confidence = df$Confidence, Alert = df$Alert,
+                       stringsAsFactors = FALSE)
+    modified <- file.info(path)$mtime
+    list(rows = rows, age = as.numeric(difftime(Sys.time(), modified, units = "secs")),
+         source = "CSV", where = basename(path), updated = format(modified, "%H:%M:%S"))
   })
+
+  # The camera sends events every ~3 s, so data up to 10 s old still counts as live
+  LIVE_MAX_AGE <- 10
 
   output$live_banner <- renderUI({
     ld <- live_data()
     if (is.null(ld)) return(div(class = "alert-banner", style = "background:#78909c",
                                 "No session data yet"))
-    last <- tail(ld$df, 1)
-    age <- as.numeric(difftime(Sys.time(), ld$modified, units = "secs"))
-    if (age > 5) {
+    last <- ld$rows[1, ]
+    if (is.na(ld$age) || ld$age > LIVE_MAX_AGE) {
       return(div(class = "alert-banner", style = "background:#78909c",
-                 sprintf("Detector not running (last update %s, %s)",
-                         format(ld$modified, "%H:%M:%S"), basename(ld$path))))
+                 sprintf("Detector not running (last update %s, %s, from %s)",
+                         ld$updated, ld$where, ld$source)))
     }
     if (last$Alert == "ON") {
       div(class = "alert-banner",
@@ -198,24 +257,26 @@ server <- function(input, output, session) {
   output$live_cards <- renderUI({
     ld <- live_data()
     req(ld)
-    last <- tail(ld$df, 1)
+    last <- ld$rows[1, ]
     color <- color_for(last$Behavior)
-    fluidRow(
-      column(2, stat_card("Session", last$Session_ID)),
-      column(2, stat_card("Behavior", last$Behavior, color)),
-      column(2, stat_card("EAR", ifelse(is.na(last$EAR), "-", sprintf("%.2f", last$EAR)))),
-      column(2, stat_card("Head pose", last$Head_Pose)),
-      column(2, stat_card("Confidence", sprintf("%.2f", last$Confidence))),
-      column(2, stat_card("Alert", last$Alert,
-                          ifelse(last$Alert == "ON", "#c62828", "#2e7d32")))
+    tagList(
+      fluidRow(
+        column(2, stat_card("Session", last$Session_ID)),
+        column(2, stat_card("Behavior", last$Behavior, color)),
+        column(2, stat_card("EAR", ifelse(is.na(last$EAR), "-", sprintf("%.2f", last$EAR)))),
+        column(2, stat_card("Head pose", last$Head_Pose)),
+        column(2, stat_card("Confidence", sprintf("%.2f", last$Confidence))),
+        column(2, stat_card("Alert", last$Alert,
+                            ifelse(last$Alert == "ON", "#c62828", "#2e7d32")))
+      ),
+      helpText(paste0("Data from: ", ld$source, " (", ld$where, ")"))
     )
   })
 
   output$live_table <- renderDT({
     ld <- live_data()
     req(ld)
-    recent <- ld$df %>% filter(Behavior != "Normal") %>% tail(15)
-    recent <- recent[rev(seq_len(nrow(recent))), ]
+    recent <- ld$rows %>% filter(Behavior != "Normal") %>% head(15)
     datatable(recent, rownames = FALSE,
               options = list(dom = "t", pageLength = 15, ordering = FALSE))
   })
@@ -224,6 +285,9 @@ server <- function(input, output, session) {
   ov_data <- reactive({
     df <- all_data()
     req(df, input$ov_sessions)
+    if (isTruthy(input$ov_driver) && input$ov_driver != "All drivers") {
+      df <- df %>% filter(Driver == input$ov_driver)
+    }
     df %>% filter(Session_ID %in% input$ov_sessions)
   })
 
@@ -231,6 +295,7 @@ server <- function(input, output, session) {
     df <- ov_data()
     div(class = "card",
         div(class = "card-title", "Selected data"),
+        p(strong(source_label(all_data()))),
         p(nrow(df), "rows,", length(unique(df$Session_ID)), "sessions"),
         p(round(100 * mean(df$Risky), 1), "% of rows are risky"))
   })

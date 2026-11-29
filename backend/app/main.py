@@ -10,23 +10,25 @@ Endpoints so far:
     /, /health, /health/db     is the API (and the database) working?
     /drivers ...               create, list, view, edit, deactivate drivers
     /sessions ...              start/stop sessions, save and read behavior events
+    /events/export, /live/state  data for the whole dashboard and the statistics
 """
 
 from fastapi import FastAPI, HTTPException
 from sqlalchemy import text
 
 from backend.app.database import engine
-from backend.app.routers import drivers, sessions
+from backend.app.routers import dashboard, drivers, sessions
 
 app = FastAPI(
     title="Driver Monitoring System API",
     description="Backend for drivers, face enrollment, sessions and behavior events.",
-    version="0.3.0",
+    version="0.4.0",
 )
 
 # Each router adds a group of endpoints (see backend/app/routers/)
 app.include_router(drivers.router)
 app.include_router(sessions.router)
+app.include_router(dashboard.router)
 
 
 @app.get("/", tags=["General"])

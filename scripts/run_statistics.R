@@ -2,6 +2,9 @@
 #
 # Run from the project root:   Rscript scripts/run_statistics.R
 #
+# Data: from the database through FastAPI if uvicorn is running, otherwise from
+# the CSV files in data/sessions. Force one with DMS_DATA_SOURCE=api or =csv.
+#
 # Turns each "Expected Analysis" item from the project brief into a tested claim
 # and saves the tables to analysis/output/stats_*.csv, a plain-English summary
 # to analysis/output/statistics_summary.txt, and two box plots.
@@ -18,6 +21,8 @@ suppressPackageStartupMessages({
   library(ggplot2)
 })
 source("frontend/utils/data_loader.R")
+source("frontend/R/api.R")
+source("frontend/R/data_source.R")
 
 # Sessions S01-S04 were recorded before Eating/Drinking detection existed, so
 # including them would compare code versions rather than drivers.
@@ -27,7 +32,9 @@ OUT <- "analysis/output"
 dir.create(OUT, recursive = TRUE, showWarnings = FALSE)
 set.seed(42)   # for the Monte Carlo p-values
 
-all_df <- add_derived(load_all_sessions("data/sessions"))
+raw_df <- load_dms_data(sessions_dir = "data/sessions")
+DATA_SOURCE <- attr(raw_df, "source")
+all_df <- add_derived(raw_df)
 df <- all_df %>% filter(!Session_ID %in% EXCLUDE_SESSIONS)
 BEHAVIOR_LEVELS_ALL <- c("Normal", "Drowsy", "Distracted", "Using Phone", "Eating", "Drinking")
 df$Behavior <- factor(df$Behavior, levels = BEHAVIOR_LEVELS_ALL)
@@ -66,6 +73,8 @@ epsilon_sq <- function(kw, n) as.numeric(kw$statistic / (n - 1))
 
 say("DRIVER MONITORING SYSTEM - INFERENTIAL STATISTICS")
 say("Generated: ", format(Sys.time(), "%Y-%m-%d %H:%M"))
+say("Data source: ", ifelse(DATA_SOURCE == "database", "database (Neon, through FastAPI)",
+                            "CSV files in data/sessions"))
 say("Sessions analysed: ", paste(sort(unique(df$Session_ID)), collapse = ", "),
     "  (excluded: ", paste(EXCLUDE_SESSIONS, collapse = ", "), ")")
 say("Rows: ", nrow(df), "   Episodes: ", nrow(episodes),
