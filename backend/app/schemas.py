@@ -11,7 +11,7 @@ response.
 import uuid
 from datetime import datetime
 from typing import Literal
-
+import math
 from pydantic import (
     AwareDatetime,
     BaseModel,
