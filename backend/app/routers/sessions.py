@@ -80,10 +80,19 @@ def start_session(data: SessionStart, db: Session = Depends(get_db)):
         if not driver.is_active:
             raise HTTPException(status_code=409, detail="Driver is deactivated")
 
+    if data.session_code is not None:
+        taken = db.execute(
+            select(MonitoringSession.session_id)
+            .where(MonitoringSession.session_code == data.session_code)
+        ).first()
+        if taken:
+            raise HTTPException(status_code=409,
+                                detail=f"Session code {data.session_code} already exists")
+
     # Two programs could pick the same next code at the same moment: retry if so
     for _ in range(3):
         session = MonitoringSession(
-            session_code=_next_session_code(db),
+            session_code=data.session_code or _next_session_code(db),
             driver_id=data.driver_id,
             identity_status=data.identity_status,
             recognition_score=data.recognition_score,
@@ -96,6 +105,9 @@ def start_session(data: SessionStart, db: Session = Depends(get_db)):
             db.commit()
         except IntegrityError:
             db.rollback()
+            if data.session_code is not None:
+                raise HTTPException(status_code=409, detail=f"Session code "
+                                    f"{data.session_code} already exists")
             continue
         db.refresh(session)
         return session

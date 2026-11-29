@@ -41,3 +41,8 @@ alert_manager:
 logging:
   sessions_dir: data/sessions
   interval_seconds: 1.0        # write a row at most once per second (and instantly when behavior changes)
+
+api:
+  enabled: true                 # also save sessions in the database (CSV is always written)
+  url: http://127.0.0.1:8000    # where FastAPI (uvicorn) runs
+  batch_seconds: 3.0            # send the waiting events every 3 seconds

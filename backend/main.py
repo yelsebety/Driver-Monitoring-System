@@ -1,4 +1,6 @@
+import argparse
 import time
+
 import cv2
 
 from backend.core.alert_manager import AlertManager
@@ -8,11 +10,28 @@ from backend.core.ear_calculator import EarTracker, average_ear
 from backend.core.face_mesh import FaceMesh
 from backend.core.head_pose import HeadPoseEstimator
 from backend.core.object_detector import ObjectDetector
+from backend.storage.api_logger import ApiLogger
 from backend.storage.csv_logger import CsvLogger
 from backend.utils.proximity import compute_regions
 
 
+def parse_args():
+    parser = argparse.ArgumentParser(description="Driver Monitoring System")
+    parser.add_argument(
+        "--driver",
+        help='Full name of the registered driver, e.g. --driver "Ali Ahmed". '
+             "Without it, the session is saved as 'unknown'.",
+    )
+    parser.add_argument(
+        "--no-api",
+        action="store_true",
+        help="Do not send anything to the API (CSV only, like before).",
+    )
+    return parser.parse_args()
+
+
 def main():
+    args = parse_args()
     cfg = load_config()
 
     cam_cfg = cfg["camera"]
@@ -80,6 +99,36 @@ def main():
     print(f"Logging session {logger.session_id} to {logger.path}")
 
     # -------------------------------------------------
+    # DATABASE (through the FastAPI backend)
+    # The CSV above is always written; the database is extra.
+    # -------------------------------------------------
+
+    api_cfg = cfg.get("api", {})
+
+    api = ApiLogger(
+        api_cfg.get("url", "http://127.0.0.1:8000"),
+        batch_seconds=api_cfg.get("batch_seconds", 3.0),
+        enabled=api_cfg.get("enabled", True) and not args.no_api,
+    )
+
+    driver_id = None
+    identity_status = "unknown"
+
+    if args.driver:
+        driver_id, driver_name = api.find_driver(args.driver)
+        if driver_id:
+            identity_status = "manual"
+            print(f"Driver: {driver_name}")
+        else:
+            print("Driver not found: this session is saved as 'unknown'.")
+
+    api.start(
+        session_code=logger.session_id,
+        identity_status=identity_status,
+        driver_id=driver_id,
+    )
+
+    # -------------------------------------------------
     # AUTOMATIC SHUTDOWN CONFIGURATION
     # -------------------------------------------------
 
@@ -87,6 +136,9 @@ def main():
 
     missing_face_since = None
     auto_shutdown = False
+
+    # Why the session ended (saved in the database)
+    termination_reason = "manual_stop"
 
     print("Driver Monitoring System Running...")
     print("1. Look straight ahead and press 'c' to calibrate head pose.")
@@ -98,6 +150,8 @@ def main():
         frame = cam.read()
 
         if frame is None:
+            print("Camera stopped sending frames.")
+            termination_reason = "camera_failure"
             break
 
         h, w = frame.shape[:2]
@@ -128,6 +182,7 @@ def main():
                 )
 
                 auto_shutdown = True
+                termination_reason = "face_missing_timeout"
                 break
 
         else:
@@ -184,13 +239,17 @@ def main():
         # SAVE RESULT TO SESSION CSV
         # -------------------------------------------------
 
-        logger.log(
+        row = dict(
             behavior=classifier.behavior,
             ear=ear_state["ear"] if points is not None else None,
             head_pose=head_label or "Away",
             confidence=classifier.confidence,
             alert=(state != "Normal"),
         )
+
+        # The same row goes to the CSV and (in the background) to the database
+        if logger.log(**row):
+            api.add(**row)
 
         # -------------------------------------------------
         # DRAW MOUTH AREA
@@ -282,6 +341,24 @@ def main():
             2,
         )
 
+        # Database status at the bottom of the window
+        if api.enabled:
+            db_text = (f"DB: {api.session_code} saved ({api.sent} events)"
+                       if api.online else "DB: offline - saving to CSV")
+            db_color = (0, 255, 0) if api.online else (0, 0, 255)
+        else:
+            db_text, db_color = "DB: off - CSV only", (200, 200, 200)
+
+        cv2.putText(
+            frame,
+            db_text,
+            (10, h - 15),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            db_color,
+            2,
+        )
+
         cv2.imshow("Driver Monitoring System", frame)
 
         key = cv2.waitKey(1) & 0xFF
@@ -306,6 +383,10 @@ def main():
         print(f"Removed {removed_rows} terminal no-face rows.")
 
     logger.close()
+
+    # Same rule for the database: after an auto-shutdown the final no-face
+    # rows are dropped, then the session is closed with its reason
+    api.stop(termination_reason, drop_trailing_no_face=auto_shutdown)
 
     face_mesh.close()
     cam.release()

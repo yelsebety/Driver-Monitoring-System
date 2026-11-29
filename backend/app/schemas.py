@@ -110,6 +110,11 @@ class SessionStart(BaseModel):
     recognition_score: float | None = Field(default=None, ge=-1, le=1)
     started_at: AwareDatetime | None = Field(
         default=None, description="Leave empty to use the server's current time")
+    session_code: str | None = Field(
+        default=None, pattern=r"^S\d{2,}$", examples=["S22"],
+        description="Optional: the camera program sends the code of its CSV file "
+                    "(e.g. S22) so the database and the CSV match. "
+                    "Leave empty to get the next free code.")
 
 
 class SessionStop(BaseModel):
