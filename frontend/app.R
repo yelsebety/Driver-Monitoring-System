@@ -10,6 +10,8 @@
 #   Overview         - the 6 analysis charts, for the sessions you tick
 #   Statistics       - results of scripts/run_statistics.R (+ a button to re-run it)
 #   Session Explorer - one session as a timeline and a table
+#   Drivers          - registered drivers, from the database (needs uvicorn running)
+#   Driver Dashboard - one driver's statistics, sessions and events, from the database
 #
 # Uses only shiny, dplyr, ggplot2 and DT.
 
@@ -25,6 +27,7 @@ OUTPUT_DIR <- file.path(ROOT, "analysis", "output")
 
 source(file.path(ROOT, "frontend", "utils", "data_loader.R"))
 source(file.path(ROOT, "frontend", "utils", "plots.R"))
+source(file.path(ROOT, "frontend", "R", "api.R"))
 
 BEHAVIORS <- c("Normal", "Drowsy", "Distracted", "Using Phone", "Eating", "Drinking")
 BEHAVIOR_COLORS <- c(Normal = "#2e7d32", Drowsy = "#c62828", Distracted = "#ef6c00",
@@ -51,6 +54,8 @@ stat_card <- function(title, value, color = "#37474f") {
       div(class = "card-value", style = paste0("color:", color), value))
 }
 
+source(file.path(ROOT, "frontend", "modules", "mod_drivers.R"), local = TRUE)
+
 # ---------- user interface ----------
 ui <- fluidPage(
   tags$head(tags$style(HTML("
@@ -67,6 +72,7 @@ ui <- fluidPage(
   titlePanel("Driver Monitoring System"),
 
   tabsetPanel(
+    id = "main_tabs",
     # ---- 1. Live monitor ----
     tabPanel("Live Monitor",
       br(),
@@ -126,12 +132,19 @@ ui <- fluidPage(
       ),
       plotOutput("se_timeline", height = "300px"),
       DTOutput("se_table")
-    )
+    ),
+
+    # ---- 5 + 6. Drivers and one driver's dashboard (from the database) ----
+    drivers_list_ui("drv"),
+    driver_dashboard_ui("drv")
   )
 )
 
 # ---------- server ----------
 server <- function(input, output, session) {
+
+  # Drivers + Driver Dashboard tabs (frontend/modules/mod_drivers.R)
+  drivers_server("drv", parent_session = session)
 
   # All session data; reloaded by the button or after re-running statistics
   reload <- reactiveVal(0)

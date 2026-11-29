@@ -9,6 +9,7 @@ Used by the DASHBOARD:
     GET  /sessions/{session_id}         one session + a summary of its events
     GET  /sessions/{session_id}/events  the session's events, in time order
     GET  /drivers/{driver_id}/sessions  one driver's session history
+    GET  /drivers/{driver_id}/statistics  totals + every session's counts
 """
 
 import re
@@ -23,6 +24,7 @@ from sqlalchemy.orm import Session
 from backend.app.database import get_db
 from backend.app.models import BehaviorEvent, Driver, MonitoringSession
 from backend.app.schemas import (
+    DriverStatistics,
     EventBatch,
     EventBatchResult,
     EventRead,
@@ -30,6 +32,7 @@ from backend.app.schemas import (
     SessionRead,
     SessionStart,
     SessionStop,
+    SessionSummary,
 )
 
 router = APIRouter(tags=["Sessions"])
@@ -214,3 +217,67 @@ def list_driver_sessions(driver_id: uuid.UUID, db: Session = Depends(get_db)):
         .where(MonitoringSession.driver_id == driver_id)
         .order_by(MonitoringSession.started_at.desc())
     ).scalars().all()
+
+@router.get("/drivers/{driver_id}/statistics", response_model=DriverStatistics,
+            tags=["Drivers"])
+def driver_statistics(driver_id: uuid.UUID, db: Session = Depends(get_db)):
+    """A driver's totals (sessions, driving time, events, alerts, each behavior)
+    and the same counts for every session, newest first.
+
+    Events are logged about once per second (and on every behavior change),
+    so an event count is roughly the number of seconds spent in that behavior."""
+    driver = db.get(Driver, driver_id)
+    if driver is None:
+        raise HTTPException(status_code=404, detail="Driver not found")
+
+    sessions = db.execute(
+        select(MonitoringSession)
+        .where(MonitoringSession.driver_id == driver_id)
+        .order_by(MonitoringSession.started_at.desc())
+    ).scalars().all()
+
+    # One query: number of events and alerts per session and behavior
+    rows = db.execute(
+        select(
+            BehaviorEvent.session_id,
+            BehaviorEvent.behavior,
+            func.count(),
+            func.count().filter(BehaviorEvent.alert_triggered.is_(True)),
+        )
+        .join(MonitoringSession,
+              MonitoringSession.session_id == BehaviorEvent.session_id)
+        .where(MonitoringSession.driver_id == driver_id)
+        .group_by(BehaviorEvent.session_id, BehaviorEvent.behavior)
+    ).all()
+
+    per_session = {}
+    for session_id, behavior, n, alerts in rows:
+        entry = per_session.setdefault(session_id, {"counts": {}, "alerts": 0})
+        entry["counts"][behavior] = n
+        entry["alerts"] += alerts
+
+    summaries = []
+    totals: dict[str, int] = {}
+    for s in sessions:
+        entry = per_session.get(s.session_id, {"counts": {}, "alerts": 0})
+        summary = SessionSummary.model_validate(s)
+        summary.behavior_counts = entry["counts"]
+        summary.event_count = sum(entry["counts"].values())
+        summary.alert_count = entry["alerts"]
+        summaries.append(summary)
+        for behavior, n in entry["counts"].items():
+            totals[behavior] = totals.get(behavior, 0) + n
+
+    return DriverStatistics(
+        driver_id=driver.driver_id,
+        full_name=driver.full_name,
+        is_active=driver.is_active,
+        total_sessions=len(sessions),
+        completed_sessions=sum(1 for s in sessions if s.status == "completed"),
+        total_driving_seconds=sum(s.duration_seconds or 0 for s in sessions),
+        last_session_at=sessions[0].started_at if sessions else None,
+        total_events=sum(totals.values()),
+        total_alerts=sum(x.alert_count for x in summaries),
+        behavior_counts=totals,
+        sessions=summaries,
+    )

@@ -1,0 +1,317 @@
+# Drivers pages of the dashboard (data comes from the FastAPI backend, not CSV files)
+#
+#   "Drivers" tab          - every registered driver, with sessions and last session.
+#                            Click a driver to open their dashboard.
+#   "Driver Dashboard" tab - ONE driver: totals, behavior chart, trend across
+#                            sessions, session history, and one session's events.
+#
+# The same dashboard is reused for every driver: it is filtered by driver_id,
+# never hard-coded per person.
+#
+# Needs: frontend/R/api.R (api_* functions), and from app.R: stat_card(),
+# BEHAVIORS, BEHAVIOR_COLORS. uvicorn must be running.
+
+RISKY <- c("Drowsy", "Distracted", "Using Phone", "Eating", "Drinking")
+
+format_duration <- function(seconds) {
+  seconds <- round(sum(seconds, na.rm = TRUE))
+  h <- seconds %/% 3600; m <- (seconds %% 3600) %/% 60; s <- seconds %% 60
+  if (h > 0) sprintf("%dh %02dm", h, m) else if (m > 0) sprintf("%dm %02ds", m, s) else sprintf("%ds", s)
+}
+
+api_down_message <- function() {
+  div(class = "alert-banner", style = "background:#78909c; font-size:18px",
+      "Cannot reach the API. Start it with:  uvicorn backend.app.main:app --reload")
+}
+
+# ---------------------------------------------------------------------------
+# User interface (two tabs)
+# ---------------------------------------------------------------------------
+drivers_list_ui <- function(id) {
+  ns <- NS(id)
+  tabPanel("Drivers", value = "drivers",
+    br(),
+    uiOutput(ns("api_status")),
+    fluidRow(
+      column(4, textInput(ns("search"), NULL, placeholder = "Search by name or email")),
+      column(3, checkboxInput(ns("show_inactive"), "Show deactivated drivers")),
+      column(2, actionButton(ns("refresh"), "Refresh"))
+    ),
+    DTOutput(ns("drivers_table")),
+    helpText("Click a driver to open their dashboard.")
+  )
+}
+
+driver_dashboard_ui <- function(id) {
+  ns <- NS(id)
+  tabPanel("Driver Dashboard", value = "driver_dashboard",
+    br(),
+    fluidRow(
+      column(4, selectInput(ns("driver"), "Driver", choices = NULL)),
+      column(5, dateRangeInput(ns("dates"), "Sessions between",
+                               start = Sys.Date() - 30, end = Sys.Date())),
+      column(3, br(), actionButton(ns("reload"), "Reload"))
+    ),
+    uiOutput(ns("message")),
+    uiOutput(ns("cards")),
+    fluidRow(
+      column(6, plotOutput(ns("behavior_plot"), height = "300px")),
+      column(6, plotOutput(ns("trend_plot"), height = "300px"))
+    ),
+    h4("Session history"),
+    helpText("Click a session to see its timeline and events."),
+    DTOutput(ns("sessions_table")),
+    uiOutput(ns("session_title")),
+    plotOutput(ns("session_timeline"), height = "260px"),
+    DTOutput(ns("events_table"))
+  )
+}
+
+# ---------------------------------------------------------------------------
+# Server
+# ---------------------------------------------------------------------------
+# parent_session + tabs_id let a click in the Drivers tab switch to the dashboard tab
+drivers_server <- function(id, parent_session, tabs_id = "main_tabs") {
+  moduleServer(id, function(input, output, session) {
+
+    api_up <- reactive({
+      invalidateLater(10000)
+      input$refresh
+      api_is_up()
+    })
+
+    output$api_status <- renderUI({
+      if (api_up()) {
+        div(style = "color:#2e7d32; font-weight:bold; margin-bottom:10px",
+            paste("API connected:", api_base_url()))
+      } else {
+        api_down_message()
+      }
+    })
+
+    # ---------- Drivers tab ----------
+    drivers_overview <- reactive({
+      input$refresh
+      req(api_up())
+      drivers <- tryCatch(api_list_drivers(include_inactive = input$show_inactive,
+                                           search = input$search),
+                          error = function(e) NULL)
+      req(drivers)
+      if (nrow(drivers) == 0) return(drivers)
+      info <- lapply(drivers$driver_id, function(d) {
+        s <- tryCatch(api_driver_statistics(d), error = function(e) NULL)
+        if (is.null(s)) return(c(NA, NA, NA))
+        last <- if (is.null(s$sessions)) NA else format(max(s$sessions$started_at), "%Y-%m-%d %H:%M")
+        c(s$total_sessions, format_duration(s$total_driving_seconds), last)
+      })
+      info <- do.call(rbind, info)
+      drivers$sessions <- as.integer(info[, 1])
+      drivers$driving_time <- info[, 2]
+      drivers$last_session <- info[, 3]
+      drivers
+    })
+
+    output$drivers_table <- renderDT({
+      d <- drivers_overview()
+      shown <- data.frame(
+        Driver = d$full_name,
+        Status = ifelse(d$is_active, "Active", "Deactivated"),
+        Sessions = d$sessions,
+        `Driving time` = d$driving_time,
+        `Last session` = d$last_session,
+        Email = d$email,
+        `Driver ID` = d$driver_id,
+        check.names = FALSE
+      )
+      datatable(shown, rownames = FALSE, selection = "single",
+                options = list(dom = "t", pageLength = 50))
+    })
+
+    # All drivers (also deactivated ones) can be opened in the dashboard
+    all_drivers <- reactive({
+      input$refresh
+      input$reload
+      req(api_up())
+      tryCatch(api_list_drivers(include_inactive = TRUE), error = function(e) NULL)
+    })
+
+    observe({
+      d <- all_drivers()
+      req(d, nrow(d) > 0)
+      choices <- setNames(d$driver_id, d$full_name)
+      selected <- if (isTruthy(input$driver) && input$driver %in% d$driver_id) input$driver else d$driver_id[1]
+      updateSelectInput(session, "driver", choices = choices, selected = selected)
+    })
+
+    # Click a driver -> open their dashboard
+    observeEvent(input$drivers_table_rows_selected, {
+      d <- drivers_overview()
+      row <- input$drivers_table_rows_selected
+      req(row, nrow(d) >= row)
+      updateSelectInput(session, "driver", selected = d$driver_id[row])
+      updateTabsetPanel(parent_session, tabs_id, selected = "driver_dashboard")
+    })
+
+    # ---------- Driver Dashboard tab ----------
+    stats <- reactive({
+      req(input$driver)
+      input$reload
+      tryCatch(api_driver_statistics(input$driver), error = function(e) {
+        showNotification(conditionMessage(e), type = "error")
+        NULL
+      })
+    })
+
+    # When another driver is chosen, set the dates to cover all their sessions
+    observeEvent(stats(), {
+      s <- stats()
+      req(s, !is.null(s$sessions))
+      days <- as.Date(s$sessions$started_at, tz = "Africa/Cairo")
+      updateDateRangeInput(session, "dates", start = min(days), end = max(max(days), Sys.Date()))
+    })
+
+    sessions <- reactive({
+      s <- stats()
+      req(s)
+      if (is.null(s$sessions)) return(NULL)
+      days <- as.Date(s$sessions$started_at, tz = "Africa/Cairo")
+      keep <- days >= input$dates[1] & days <= input$dates[2]
+      s$sessions[keep, , drop = FALSE]
+    })
+
+    output$message <- renderUI({
+      if (!api_up()) return(api_down_message())
+      s <- stats()
+      if (!is.null(s) && is.null(s$sessions)) {
+        div(class = "card", paste(s$full_name, "has no sessions yet."))
+      } else if (!is.null(sessions()) && nrow(sessions()) == 0) {
+        div(class = "card", "No sessions in the chosen dates.")
+      }
+    })
+
+    output$cards <- renderUI({
+      ss <- sessions()
+      req(ss, nrow(ss) > 0)
+      fluidRow(
+        column(2, stat_card("Sessions", nrow(ss))),
+        column(2, stat_card("Driving time", format_duration(ss$duration_seconds))),
+        column(2, stat_card("Drowsy (~s)", sum(ss$Drowsy), BEHAVIOR_COLORS[["Drowsy"]])),
+        column(2, stat_card("Distracted (~s)", sum(ss$Distracted), BEHAVIOR_COLORS[["Distracted"]])),
+        column(2, stat_card("Phone / Eat / Drink (~s)",
+                            sum(ss$`Using Phone`) + sum(ss$Eating) + sum(ss$Drinking),
+                            BEHAVIOR_COLORS[["Using Phone"]])),
+        column(2, stat_card("Alerts", sum(ss$alert_count), "#c62828"))
+      )
+    })
+
+    output$behavior_plot <- renderPlot({
+      ss <- sessions()
+      req(ss, nrow(ss) > 0)
+      totals <- data.frame(Behavior = factor(RISKY, levels = rev(RISKY)),
+                           Seconds = vapply(RISKY, function(b) sum(ss[[b]]), numeric(1)))
+      ggplot(totals, aes(Behavior, Seconds, fill = as.character(Behavior))) +
+        geom_col(show.legend = FALSE) +
+        geom_text(aes(label = Seconds), hjust = -0.2) +
+        coord_flip() +
+        scale_fill_manual(values = BEHAVIOR_COLORS) +
+        expand_limits(y = max(totals$Seconds) * 1.15 + 1) +
+        labs(title = "Risky behavior, all chosen sessions",
+             x = NULL, y = "Logged events (about 1 per second)") +
+        theme_minimal(base_size = 13)
+    })
+
+    output$trend_plot <- renderPlot({
+      ss <- sessions()
+      req(ss, nrow(ss) > 0)
+      ss <- ss[ss$event_count > 0, , drop = FALSE]
+      validate(need(nrow(ss) > 0, "No events recorded yet."))
+      ss <- ss[order(ss$started_at), , drop = FALSE]      # oldest -> newest
+      order_codes <- ss$session_code
+      trend <- rbind(
+        data.frame(Session = ss$session_code, Behavior = "Drowsy",
+                   Percent = 100 * ss$Drowsy / ss$event_count),
+        data.frame(Session = ss$session_code, Behavior = "Distracted",
+                   Percent = 100 * ss$Distracted / ss$event_count)
+      )
+      trend$Session <- factor(trend$Session, levels = order_codes)
+      ggplot(trend, aes(Session, Percent, color = Behavior, group = Behavior)) +
+        geom_line(linewidth = 1) +
+        geom_point(size = 3) +
+        scale_color_manual(values = BEHAVIOR_COLORS) +
+        labs(title = "Share of each session spent drowsy / distracted",
+             x = "Session (oldest to newest)", y = "% of the session", color = NULL) +
+        theme_minimal(base_size = 13) +
+        theme(legend.position = "top")
+    })
+
+    output$sessions_table <- renderDT({
+      ss <- sessions()
+      req(ss, nrow(ss) > 0)
+      shown <- data.frame(
+        Session = ss$session_code,
+        Start = format(ss$started_at, "%Y-%m-%d %H:%M"),
+        Duration = ifelse(is.na(ss$duration_seconds), "running",
+                          vapply(ss$duration_seconds, format_duration, character(1))),
+        Status = ss$status,
+        `End reason` = ifelse(is.na(ss$termination_reason), "", ss$termination_reason),
+        Events = ss$event_count,
+        Alerts = ss$alert_count,
+        Drowsy = ss$Drowsy,
+        Distracted = ss$Distracted,
+        Phone = ss$`Using Phone`,
+        Eating = ss$Eating,
+        Drinking = ss$Drinking,
+        check.names = FALSE
+      )
+      datatable(shown, rownames = FALSE, selection = "single",
+                options = list(pageLength = 10, order = list(list(1, "desc"))))
+    })
+
+    # ---------- One session ----------
+    chosen_session <- reactive({
+      ss <- sessions()
+      row <- input$sessions_table_rows_selected
+      req(ss, row, nrow(ss) >= row)
+      ss[row, , drop = FALSE]
+    })
+
+    session_events <- reactive({
+      tryCatch(api_session_events(chosen_session()$session_id), error = function(e) NULL)
+    })
+
+    output$session_title <- renderUI({
+      s <- chosen_session()
+      h4(paste0("Session ", s$session_code, " - ", format(s$started_at, "%Y-%m-%d %H:%M")))
+    })
+
+    output$session_timeline <- renderPlot({
+      ev <- session_events()
+      validate(need(!is.null(ev) && nrow(ev) > 0, "This session has no events."))
+      ev$Behavior <- factor(ev$behavior, levels = BEHAVIORS)
+      ev$Seconds <- as.numeric(difftime(ev$timestamp, min(ev$timestamp), units = "secs"))
+      ev$End <- c(ev$Seconds[-1], max(ev$Seconds) + 1)
+      ggplot(ev, aes(xmin = Seconds, xmax = pmax(End, Seconds + 0.5), y = Behavior,
+                     color = Behavior)) +
+        geom_linerange(linewidth = 8, show.legend = FALSE) +
+        scale_color_manual(values = BEHAVIOR_COLORS, drop = FALSE) +
+        scale_y_discrete(drop = FALSE, limits = rev(BEHAVIORS)) +
+        labs(x = "Seconds since session start", y = NULL) +
+        theme_minimal(base_size = 13)
+    })
+
+    output$events_table <- renderDT({
+      ev <- session_events()
+      req(ev, nrow(ev) > 0)
+      shown <- data.frame(
+        Time = format(ev$timestamp, "%H:%M:%S"),
+        Behavior = ev$behavior,
+        EAR = round(ev$ear, 3),
+        `Head pose` = ev$head_pose,
+        Confidence = round(ev$confidence, 2),
+        Alert = ifelse(ev$alert_triggered, "ON", "OFF"),
+        check.names = FALSE
+      )
+      datatable(shown, rownames = FALSE, filter = "top", options = list(pageLength = 15))
+    })
+  })
+}

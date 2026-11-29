@@ -178,3 +178,27 @@ class SessionDetail(SessionRead):
     event_count: int = 0
     alert_count: int = 0
     behavior_counts: dict[str, int] = {}
+
+# ---------------------------------------------------------------------------
+# Driver statistics (for the driver dashboard)
+# ---------------------------------------------------------------------------
+class SessionSummary(SessionRead):
+    """One session with its event counts."""
+    event_count: int = 0
+    alert_count: int = 0
+    behavior_counts: dict[str, int] = {}
+
+
+class DriverStatistics(BaseModel):
+    """Everything a driver's dashboard needs, in one request."""
+    driver_id: uuid.UUID
+    full_name: str
+    is_active: bool
+    total_sessions: int
+    completed_sessions: int
+    total_driving_seconds: int
+    last_session_at: datetime | None
+    total_events: int
+    total_alerts: int
+    behavior_counts: dict[str, int]
+    sessions: list[SessionSummary]        # newest first

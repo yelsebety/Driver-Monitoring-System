@@ -55,3 +55,79 @@ api_is_up <- function() {
 api_health_db <- function() {
   api_get("health/db")
 }
+# ---------------------------------------------------------------------------
+# Drivers and sessions
+# ---------------------------------------------------------------------------
+
+# All drivers (active only unless include_inactive = TRUE), as a data frame
+api_list_drivers <- function(include_inactive = FALSE, search = NULL) {
+  query <- list(include_inactive = tolower(as.character(include_inactive)))
+  if (!is.null(search) && nzchar(trimws(search))) query$search <- trimws(search)
+  res <- api_get("drivers", query = query)
+  if (length(res) == 0) {
+    return(data.frame(driver_id = character(), full_name = character(),
+                      email = character(), is_active = logical(),
+                      created_at = character(), stringsAsFactors = FALSE))
+  }
+  res$email[is.na(res$email)] <- ""
+  as.data.frame(res, stringsAsFactors = FALSE)
+}
+
+# One driver's totals and every session's counts (GET /drivers/{id}/statistics).
+# Returns a list; $sessions is a data frame with one column per behavior.
+api_driver_statistics <- function(driver_id) {
+  req <- request(api_base_url()) |>
+    req_url_path_append("drivers", driver_id, "statistics") |>
+    req_timeout(10) |>
+    req_error(is_error = function(resp) FALSE)
+  resp <- tryCatch(req_perform(req), error = function(e) {
+    stop("Cannot reach the API at ", api_base_url(), ". Is uvicorn running?", call. = FALSE)
+  })
+  body <- resp_body_json(resp, simplifyVector = FALSE)
+  if (resp_status(resp) >= 400) stop("API error ", resp_status(resp), ": ", body$detail, call. = FALSE)
+
+  behaviors <- c("Normal", "Drowsy", "Distracted", "Using Phone", "Eating", "Drinking")
+  rows <- lapply(body$sessions, function(s) {
+    counts <- vapply(behaviors, function(b) {
+      n <- s$behavior_counts[[b]]
+      if (is.null(n)) 0L else as.integer(n)
+    }, integer(1))
+    data.frame(
+      session_id = s$session_id,
+      session_code = s$session_code,
+      identity_status = s$identity_status,
+      started_at = parse_api_time(s$started_at),
+      ended_at = parse_api_time(if (is.null(s$ended_at)) NA else s$ended_at),
+      duration_seconds = if (is.null(s$duration_seconds)) NA_integer_ else as.integer(s$duration_seconds),
+      status = s$status,
+      termination_reason = if (is.null(s$termination_reason)) NA_character_ else s$termination_reason,
+      event_count = as.integer(s$event_count),
+      alert_count = as.integer(s$alert_count),
+      t(counts),
+      check.names = FALSE,
+      stringsAsFactors = FALSE
+    )
+  })
+  body$sessions <- if (length(rows)) do.call(rbind, rows) else NULL
+  body
+}
+
+# The events of one session, in time order, as a data frame
+api_session_events <- function(session_id, limit = 10000) {
+  ev <- api_get(paste0("sessions/", session_id, "/events"), query = list(limit = limit))
+  if (length(ev) == 0) return(NULL)
+  ev <- as.data.frame(ev, stringsAsFactors = FALSE)
+  ev$timestamp <- parse_api_time(ev$timestamp)
+  ev
+}
+
+# "2026-11-29T20:00:01Z" or "...+02:00" -> date-time shown in Cairo time.
+# (Base R only: lubridate is blocked on some of our laptops.)
+parse_api_time <- function(x, tz = "Africa/Cairo") {
+  x <- as.character(x)
+  x <- sub("Z$", "+0000", x)
+  x <- sub("([+-][0-9]{2}):([0-9]{2})$", "\\1\\2", x)
+  out <- as.POSIXct(x, format = "%Y-%m-%dT%H:%M:%OS%z", tz = "UTC")
+  attr(out, "tzone") <- tz
+  out
+}
