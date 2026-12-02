@@ -131,3 +131,86 @@ parse_api_time <- function(x, tz = "Africa/Cairo") {
   attr(out, "tzone") <- tz
   out
 }
+# ---------------------------------------------------------------------------
+# Changing data (admin page): POST / PUT / DELETE
+# ---------------------------------------------------------------------------
+
+# Turns FastAPI's error answer into one readable sentence
+api_error_text <- function(body) {
+  d <- body$detail
+  if (is.null(d)) return("unknown error")
+  if (is.character(d)) return(d)
+  # 422 validation errors: a list of {loc, msg}
+  msgs <- vapply(d, function(x) {
+    field <- if (length(x$loc)) tail(unlist(x$loc), 1) else ""
+    paste0(field, ": ", x$msg)
+  }, character(1))
+  paste(msgs, collapse = "; ")
+}
+
+# Sends POST / PUT / DELETE with an optional JSON body; returns the answer as a list.
+# Stops with the API's own message (e.g. "A driver with this email already exists").
+api_send <- function(method, path, body = NULL, timeout_seconds = 10) {
+  req <- request(api_base_url()) |>
+    req_url_path_append(path) |>
+    req_method(method) |>
+    req_timeout(timeout_seconds) |>
+    req_error(is_error = function(resp) FALSE)
+  if (!is.null(body)) req <- req_body_json(req, body, auto_unbox = TRUE, null = "null")
+
+  resp <- tryCatch(req_perform(req), error = function(e) {
+    stop("Cannot reach the API at ", api_base_url(), ". Is uvicorn running?", call. = FALSE)
+  })
+  out <- resp_body_json(resp, simplifyVector = TRUE)
+  if (resp_status(resp) >= 400) stop(api_error_text(resp_body_json(resp)), call. = FALSE)
+  out
+}
+
+api_create_driver <- function(full_name, email = NULL) {
+  body <- list(full_name = full_name)
+  if (!is.null(email) && nzchar(trimws(email))) body$email <- trimws(email)
+  api_send("POST", "drivers", body)
+}
+
+# Only the fields given are changed
+api_update_driver <- function(driver_id, full_name = NULL, email = NULL, is_active = NULL) {
+  body <- list()
+  if (!is.null(full_name)) body$full_name <- full_name
+  if (!is.null(email)) {
+    if (nzchar(trimws(email))) body$email <- trimws(email)
+    else body["email"] <- list(NULL)          # an empty box removes the email
+  }
+  if (!is.null(is_active)) body$is_active <- is_active
+  api_send("PUT", paste0("drivers/", driver_id), body)
+}
+
+# Soft delete: the driver's sessions are kept
+api_deactivate_driver <- function(driver_id) {
+  api_send("DELETE", paste0("drivers/", driver_id))
+}
+
+# A driver's face samples: dates and capture method only, never the face numbers
+api_driver_face_samples <- function(driver_id, include_inactive = FALSE) {
+  res <- api_get(paste0("drivers/", driver_id, "/face-embeddings"),
+                 query = list(include_inactive = tolower(as.character(include_inactive))))
+  if (length(res) == 0) return(NULL)
+  res <- as.data.frame(res, stringsAsFactors = FALSE)
+  res$created_at <- parse_api_time(res$created_at)
+  res
+}
+
+api_remove_face_sample <- function(embedding_id) {
+  api_send("DELETE", paste0("face-embeddings/", embedding_id))
+}
+
+# Sessions, optionally only one identity status ("recognized", "unknown", "manual")
+api_list_sessions <- function(identity_status = NULL, driver_id = NULL) {
+  query <- list()
+  if (!is.null(identity_status)) query$identity_status <- identity_status
+  if (!is.null(driver_id)) query$driver_id <- driver_id
+  res <- api_get("sessions", query = query)
+  if (length(res) == 0) return(NULL)
+  res <- as.data.frame(res, stringsAsFactors = FALSE)
+  res$started_at <- parse_api_time(res$started_at)
+  res
+}

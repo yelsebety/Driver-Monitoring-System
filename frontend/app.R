@@ -14,6 +14,8 @@
 #   Session Explorer - one session as a timeline and a table
 #   Drivers          - registered drivers, from the database (needs uvicorn running)
 #   Driver Dashboard - one driver's statistics, sessions and events, from the database
+#   Admin            - add / edit / deactivate drivers, face enrollment status,
+#                      and sessions where the driver was not recognized
 #
 # Uses only shiny, dplyr, ggplot2 and DT.
 
@@ -68,6 +70,7 @@ stat_card <- function(title, value, color = "#37474f") {
 }
 
 source(file.path(ROOT, "frontend", "modules", "mod_drivers.R"), local = TRUE)
+source(file.path(ROOT, "frontend", "modules", "mod_admin.R"), local = TRUE)
 
 # ---------- user interface ----------
 ui <- fluidPage(
@@ -150,7 +153,10 @@ ui <- fluidPage(
 
     # ---- 5 + 6. Drivers and one driver's dashboard (from the database) ----
     drivers_list_ui("drv"),
-    driver_dashboard_ui("drv")
+    driver_dashboard_ui("drv"),
+
+    # ---- 7. Admin (frontend/modules/mod_admin.R) ----
+    admin_ui("adm")
   )
 )
 
@@ -159,6 +165,9 @@ server <- function(input, output, session) {
 
   # Drivers + Driver Dashboard tabs (frontend/modules/mod_drivers.R)
   drivers_server("drv", parent_session = session)
+
+  # Admin tab (frontend/modules/mod_admin.R)
+  admin_server("adm")
 
   # All session data; reloaded by the button or after re-running statistics
   reload <- reactiveVal(0)
@@ -360,11 +369,15 @@ server <- function(input, output, session) {
   output$se_cards <- renderUI({
     df <- se_data()
     ep <- make_episodes(df) %>% filter(Behavior != "Normal")
+    who <- df$Driver[1]
+    how <- df$Identity[1]
     fluidRow(
-      column(3, stat_card("Duration", sprintf("%.1f min", max(df$Minutes)))),
-      column(3, stat_card("Rows", nrow(df))),
-      column(3, stat_card("Risky events", nrow(ep), "#c62828")),
-      column(3, stat_card("Risky time", sprintf("%.0f%%", 100 * mean(df$Risky))))
+      column(4, stat_card("Driver", paste0(who, " (", how, ")"),
+                          if (identical(how, "unknown")) "#ef6c00" else "#37474f")),
+      column(2, stat_card("Duration", sprintf("%.1f min", max(df$Minutes)))),
+      column(2, stat_card("Rows", nrow(df))),
+      column(2, stat_card("Risky events", nrow(ep), "#c62828")),
+      column(2, stat_card("Risky time", sprintf("%.0f%%", 100 * mean(df$Risky))))
     )
   })
 
