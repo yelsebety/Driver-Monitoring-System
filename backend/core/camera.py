@@ -17,7 +17,7 @@ class Camera:
         return self.cap.isOpened()
 
     def read(self):
-        """Returns one frame (an image), or None if reading failed."""
+        """Returns one original frame, or None if reading failed."""
         ok, frame = self.cap.read()
         return frame if ok else None
 
@@ -33,7 +33,6 @@ def load_config():
 
 
 if __name__ == "__main__":
-    # This part only runs when you start this file directly: it's a test.
     cfg = load_config()["camera"]
     cam = Camera(cfg["index"], cfg["width"], cfg["height"])
 
@@ -42,12 +41,19 @@ if __name__ == "__main__":
         raise SystemExit(1)
 
     print("Camera opened. Press 'q' in the video window to quit.")
+
     while True:
         frame = cam.read()
+
         if frame is None:
             print("ERROR: could not read a frame.")
             break
-        cv2.imshow("Camera test", frame)
+
+        # Mirror only the preview
+        display_frame = cv2.flip(frame, 1)
+
+        cv2.imshow("Camera test", display_frame)
+
         if cv2.waitKey(1) & 0xFF == ord("q"):
             break
 

@@ -1,0 +1,10 @@
+Session_ID,Timestamp,Behavior,EAR,Head_Pose,Confidence,Alert
+S26,2026-11-29 22:11:56,Normal,0.339,Forward,1.000,OFF
+S26,2026-11-29 22:11:57,Normal,0.355,Forward,1.000,OFF
+S26,2026-11-29 22:11:58,Normal,0.337,Forward,1.000,OFF
+S26,2026-11-29 22:11:59,Normal,0.319,Forward,1.000,OFF
+S26,2026-11-29 22:12:00,Normal,0.318,Forward,1.000,OFF
+S26,2026-11-29 22:12:01,Normal,0.325,Forward,1.000,OFF
+S26,2026-11-29 22:12:02,Normal,0.340,Forward,1.000,OFF
+S26,2026-11-29 22:12:03,Normal,0.349,Forward,1.000,OFF
+S26,2026-11-29 22:12:04,Normal,0.303,Forward,1.000,OFF

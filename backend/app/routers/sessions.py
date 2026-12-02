@@ -118,6 +118,54 @@ def start_session(data: SessionStart, db: Session = Depends(get_db)):
                                                 "please try again")
 
 
+@router.patch("/sessions/{session_id}/identity", response_model=SessionRead)
+def update_session_identity(
+    session_id: uuid.UUID,
+    driver_id: uuid.UUID,
+    recognition_score: float,
+    db: Session = Depends(get_db),
+):
+    """Assign a recognized driver to an existing running session."""
+
+    session = _get_session_or_404(db, session_id)
+
+    if session.status != "running":
+        raise HTTPException(
+            status_code=409,
+            detail="Identity can only be updated for a running session",
+        )
+
+    # Never overwrite a manually assigned driver.
+    if session.identity_status == "manual":
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot overwrite a manually assigned driver",
+        )
+
+    driver = db.get(Driver, driver_id)
+
+    if driver is None:
+        raise HTTPException(status_code=404, detail="Driver not found")
+
+    if not driver.is_active:
+        raise HTTPException(status_code=409, detail="Driver is deactivated")
+
+    if not -1 <= recognition_score <= 1:
+        raise HTTPException(
+            status_code=422,
+            detail="Recognition score must be between -1 and 1",
+        )
+
+    session.driver_id = driver_id
+    session.identity_status = "recognized"
+    session.recognition_score = recognition_score
+
+    db.commit()
+    db.refresh(session)
+
+    return session
+
+
 @router.post("/sessions/{session_id}/events", response_model=EventBatchResult,
              status_code=status.HTTP_201_CREATED)
 def add_events(session_id: uuid.UUID, batch: EventBatch, db: Session = Depends(get_db)):
