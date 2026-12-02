@@ -123,6 +123,10 @@ class SessionStop(BaseModel):
     ended_at: AwareDatetime | None = Field(
         default=None, description="Leave empty to use the server's current time")
 
+class ManualIdentityAssign(BaseModel):
+    """Admin request to manually assign a driver to an existing session."""
+    driver_id: uuid.UUID
+
 
 class EventIn(BaseModel):
     """One behavior event: the same information as one CSV row."""
@@ -251,3 +255,24 @@ class FaceEmbeddingVectorRead(FaceEmbeddingRead):
     """Embedding data returned for the recognition service."""
 
     embedding: list[float]
+
+
+# ---------------------------------------------------------------------------
+# Authentication
+# ---------------------------------------------------------------------------
+
+class LoginRequest(BaseModel):
+    email: EmailStr
+    password: str = Field(min_length=1)
+
+
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+
+
+class CurrentUserRead(BaseModel):
+    user_id: uuid.UUID
+    full_name: str
+    email: EmailStr
+    role: Literal["admin", "observer"]

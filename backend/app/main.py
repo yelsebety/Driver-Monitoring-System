@@ -1,3 +1,4 @@
+
 """FastAPI backend for the Driver Monitoring System.
 
 Run from the project root, with the venv active:
@@ -7,11 +8,18 @@ Then open in the browser:
     http://127.0.0.1:8000/docs
 """
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Depends
 from sqlalchemy import text
 
 from backend.app.database import engine
-from backend.app.routers import dashboard, drivers, face_embeddings, sessions
+from backend.app.routers import (
+    auth,
+    dashboard,
+    drivers,
+    face_embeddings,
+    sessions,
+)
+from backend.app.routers.auth import require_authenticated_user
 
 
 app = FastAPI(
@@ -25,6 +33,7 @@ app = FastAPI(
 # Register API routers
 # ---------------------------------------------------------------------------
 
+app.include_router(auth.router)
 app.include_router(drivers.router)
 app.include_router(sessions.router)
 app.include_router(face_embeddings.router)
@@ -46,13 +55,18 @@ def root():
 
 @app.get("/health", tags=["General"])
 def health():
-    """Is the API alive? (does not touch the database)"""
+    """Is the API alive? (does not touch the database)."""
     return {"status": "ok"}
 
 
 @app.get("/health/db", tags=["General"])
-def health_db():
-    """Check database connectivity, tables and current Alembic migration."""
+def health_db(
+    current_user=Depends(require_authenticated_user),
+):
+    """Check database connectivity, tables and current Alembic migration.
+
+    Requires an authenticated user because it exposes database metadata.
+    """
 
     try:
         with engine.connect() as conn:

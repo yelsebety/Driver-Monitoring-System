@@ -1,15 +1,21 @@
+
 """Session and behavior-event endpoints.
 
 Used by the CAMERA PROGRAM:
-    POST /sessions/start                start a session
-    POST /sessions/{session_id}/events  save a batch of behavior events
-    POST /sessions/{session_id}/stop    end the session, with a reason
+    POST  /sessions/start
+    PATCH /sessions/{session_id}/identity
+    POST  /sessions/{session_id}/events
+    POST  /sessions/{session_id}/stop
+
+These endpoints require the camera service API key.
 
 Used by the DASHBOARD:
-    GET  /sessions/{session_id}         one session + a summary of its events
-    GET  /sessions/{session_id}/events  the session's events, in time order
-    GET  /drivers/{driver_id}/sessions  one driver's session history
-    GET  /drivers/{driver_id}/statistics  totals + every session's counts
+    GET /sessions/{session_id}
+    GET /sessions/{session_id}/events
+    GET /drivers/{driver_id}/sessions
+    GET /drivers/{driver_id}/statistics
+
+These endpoints require an authenticated Admin or Observer.
 """
 
 import re
@@ -28,11 +34,17 @@ from backend.app.schemas import (
     EventBatch,
     EventBatchResult,
     EventRead,
+    ManualIdentityAssign,
     SessionDetail,
     SessionRead,
     SessionStart,
     SessionStop,
     SessionSummary,
+)
+from backend.app.routers.auth import (
+    require_authenticated_user,
+    require_admin,
+    require_camera_service,
 )
 
 router = APIRouter(tags=["Sessions"])
@@ -41,7 +53,10 @@ router = APIRouter(tags=["Sessions"])
 INTERRUPTED_REASONS = {"camera_failure", "system_interruption"}
 
 
-def _get_session_or_404(db: Session, session_id: uuid.UUID) -> MonitoringSession:
+def _get_session_or_404(
+    db: Session,
+    session_id: uuid.UUID
+) -> MonitoringSession:
     session = db.get(MonitoringSession, session_id)
     if session is None:
         raise HTTPException(status_code=404, detail="Session not found")
@@ -50,17 +65,33 @@ def _get_session_or_404(db: Session, session_id: uuid.UUID) -> MonitoringSession
 
 def _next_session_code(db: Session) -> str:
     """Continues the CSV numbering: S01, S02 ... S21 -> the next one is S22."""
-    codes = db.execute(select(MonitoringSession.session_code)).scalars().all()
-    numbers = [int(m.group(1)) for c in codes if (m := re.fullmatch(r"S(\d+)", c))]
+    codes = db.execute(
+        select(MonitoringSession.session_code)
+    ).scalars().all()
+
+    numbers = [
+        int(m.group(1))
+        for c in codes
+        if (m := re.fullmatch(r"S(\d+)", c))
+    ]
+
     return f"S{(max(numbers, default=0) + 1):02d}"
 
 
 # ---------------------------------------------------------------------------
-# Camera program
+# CAMERA PROGRAM - CAMERA API KEY REQUIRED
 # ---------------------------------------------------------------------------
-@router.post("/sessions/start", response_model=SessionRead,
-             status_code=status.HTTP_201_CREATED)
-def start_session(data: SessionStart, db: Session = Depends(get_db)):
+
+@router.post(
+    "/sessions/start",
+    response_model=SessionRead,
+    status_code=status.HTTP_201_CREATED,
+)
+def start_session(
+    data: SessionStart,
+    db: Session = Depends(get_db),
+    camera_service=Depends(require_camera_service),
+):
     """Starts a session.
 
     - identity_status 'recognized' or 'manual': driver_id is required, and the
@@ -68,31 +99,48 @@ def start_session(data: SessionStart, db: Session = Depends(get_db)):
     - identity_status 'unknown': driver_id must be empty, so an unknown person
       never ends up in a registered driver's history.
     """
+
     if data.identity_status == "unknown":
         if data.driver_id is not None:
-            raise HTTPException(status_code=422,
-                                detail="An 'unknown' session cannot have a driver_id")
+            raise HTTPException(
+                status_code=422,
+                detail="An 'unknown' session cannot have a driver_id"
+            )
     else:
         if data.driver_id is None:
-            raise HTTPException(status_code=422,
-                                detail=f"driver_id is required when identity_status "
-                                       f"is '{data.identity_status}'")
+            raise HTTPException(
+                status_code=422,
+                detail=f"driver_id is required when identity_status "
+                       f"is '{data.identity_status}'"
+            )
+
         driver = db.get(Driver, data.driver_id)
+
         if driver is None:
             raise HTTPException(status_code=404, detail="Driver not found")
+
         if not driver.is_active:
-            raise HTTPException(status_code=409, detail="Driver is deactivated")
+            raise HTTPException(
+                status_code=409,
+                detail="Driver is deactivated"
+            )
 
     if data.session_code is not None:
         taken = db.execute(
             select(MonitoringSession.session_id)
-            .where(MonitoringSession.session_code == data.session_code)
+            .where(
+                MonitoringSession.session_code == data.session_code
+            )
         ).first()
-        if taken:
-            raise HTTPException(status_code=409,
-                                detail=f"Session code {data.session_code} already exists")
 
-    # Two programs could pick the same next code at the same moment: retry if so
+        if taken:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Session code {data.session_code} already exists"
+            )
+
+    # Two programs could pick the same next code at the same moment:
+    # retry if so.
     for _ in range(3):
         session = MonitoringSession(
             session_code=data.session_code or _next_session_code(db),
@@ -101,29 +149,45 @@ def start_session(data: SessionStart, db: Session = Depends(get_db)):
             recognition_score=data.recognition_score,
             status="running",
         )
+
         if data.started_at is not None:
             session.started_at = data.started_at
+
         db.add(session)
+
         try:
             db.commit()
+
         except IntegrityError:
             db.rollback()
+
             if data.session_code is not None:
-                raise HTTPException(status_code=409, detail=f"Session code "
-                                    f"{data.session_code} already exists")
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Session code {data.session_code} already exists"
+                )
+
             continue
+
         db.refresh(session)
         return session
-    raise HTTPException(status_code=409, detail="Could not create a unique session code, "
-                                                "please try again")
+
+    raise HTTPException(
+        status_code=409,
+        detail="Could not create a unique session code, please try again"
+    )
 
 
-@router.patch("/sessions/{session_id}/identity", response_model=SessionRead)
+@router.patch(
+    "/sessions/{session_id}/identity",
+    response_model=SessionRead,
+)
 def update_session_identity(
     session_id: uuid.UUID,
     driver_id: uuid.UUID,
     recognition_score: float,
     db: Session = Depends(get_db),
+    camera_service=Depends(require_camera_service),
 ):
     """Assign a recognized driver to an existing running session."""
 
@@ -148,7 +212,10 @@ def update_session_identity(
         raise HTTPException(status_code=404, detail="Driver not found")
 
     if not driver.is_active:
-        raise HTTPException(status_code=409, detail="Driver is deactivated")
+        raise HTTPException(
+            status_code=409,
+            detail="Driver is deactivated"
+        )
 
     if not -1 <= recognition_score <= 1:
         raise HTTPException(
@@ -166,55 +233,153 @@ def update_session_identity(
     return session
 
 
-@router.post("/sessions/{session_id}/events", response_model=EventBatchResult,
-             status_code=status.HTTP_201_CREATED)
-def add_events(session_id: uuid.UUID, batch: EventBatch, db: Session = Depends(get_db)):
+@router.post(
+    "/sessions/{session_id}/events",
+    response_model=EventBatchResult,
+    status_code=status.HTTP_201_CREATED,
+)
+def add_events(
+    session_id: uuid.UUID,
+    batch: EventBatch,
+    db: Session = Depends(get_db),
+    camera_service=Depends(require_camera_service),
+):
     """Saves a batch of behavior events (up to 500 at once).
 
     The camera program should send events every few seconds in a batch,
-    not one request per camera frame."""
+    not one request per camera frame.
+    """
+
     session = _get_session_or_404(db, session_id)
+
     if session.status != "running":
-        raise HTTPException(status_code=409,
-                            detail=f"Session is {session.status}; events can only be "
-                                   f"added to a running session")
+        raise HTTPException(
+            status_code=409,
+            detail=f"Session is {session.status}; events can only be "
+                   f"added to a running session"
+        )
 
-    rows = [{"session_id": session_id, **event.model_dump()} for event in batch.events]
-    db.execute(insert(BehaviorEvent), rows)      # one INSERT for the whole batch
+    rows = [
+        {"session_id": session_id, **event.model_dump()}
+        for event in batch.events
+    ]
+
+    db.execute(insert(BehaviorEvent), rows)
     db.commit()
-    return EventBatchResult(session_id=session_id, inserted=len(rows))
+
+    return EventBatchResult(
+        session_id=session_id,
+        inserted=len(rows)
+    )
 
 
-@router.post("/sessions/{session_id}/stop", response_model=SessionRead)
-def stop_session(session_id: uuid.UUID, data: SessionStop, db: Session = Depends(get_db)):
+@router.post(
+    "/sessions/{session_id}/stop",
+    response_model=SessionRead,
+)
+def stop_session(
+    session_id: uuid.UUID,
+    data: SessionStop,
+    db: Session = Depends(get_db),
+    camera_service=Depends(require_camera_service),
+):
     """Ends a session and saves why it ended.
 
     camera_failure / system_interruption -> status 'interrupted'
-    any other reason                    -> status 'completed'"""
+    any other reason                    -> status 'completed'
+    """
+
     session = _get_session_or_404(db, session_id)
+
     if session.status != "running":
-        raise HTTPException(status_code=409, detail=f"Session is already {session.status}")
+        raise HTTPException(
+            status_code=409,
+            detail=f"Session is already {session.status}"
+        )
 
     ended_at = data.ended_at or datetime.now(timezone.utc)
+
     if ended_at < session.started_at:
-        raise HTTPException(status_code=422, detail="ended_at is before started_at")
+        raise HTTPException(
+            status_code=422,
+            detail="ended_at is before started_at"
+        )
 
     session.ended_at = ended_at
-    session.duration_seconds = int((ended_at - session.started_at).total_seconds())
+    session.duration_seconds = int(
+        (ended_at - session.started_at).total_seconds()
+    )
     session.termination_reason = data.termination_reason
-    session.status = ("interrupted" if data.termination_reason in INTERRUPTED_REASONS
-                      else "completed")
+
+    session.status = (
+        "interrupted"
+        if data.termination_reason in INTERRUPTED_REASONS
+        else "completed"
+    )
+
     db.commit()
     db.refresh(session)
+
     return session
 
 
 # ---------------------------------------------------------------------------
-# Dashboard
+# DASHBOARD - ADMIN / OBSERVER JWT REQUIRED
 # ---------------------------------------------------------------------------
-@router.get("/sessions/{session_id}", response_model=SessionDetail)
-def get_session(session_id: uuid.UUID, db: Session = Depends(get_db)):
+@router.patch(
+    "/sessions/{session_id}/manual-identity",
+    response_model=SessionRead,
+)
+def manually_assign_session_identity(
+    session_id: uuid.UUID,
+    data: ManualIdentityAssign,
+    db: Session = Depends(get_db),
+    current_user=Depends(require_admin),
+):
+    """Allows an Admin to manually assign a registered driver to an unknown session."""
+
+    session = _get_session_or_404(db, session_id)
+
+    if session.identity_status != "unknown":
+        raise HTTPException(
+            status_code=409,
+            detail="Only sessions with unknown identity can be manually assigned",
+        )
+
+    driver = db.get(Driver, data.driver_id)
+
+    if driver is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Driver not found",
+        )
+
+    if not driver.is_active:
+        raise HTTPException(
+            status_code=409,
+            detail="Driver is deactivated",
+        )
+
+    session.driver_id = driver.driver_id
+    session.identity_status = "manual"
+    session.recognition_score = None
+
+    db.commit()
+    db.refresh(session)
+
+    return session
+
+@router.get(
+    "/sessions/{session_id}",
+    response_model=SessionDetail,
+)
+def get_session(
+    session_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    current_user=Depends(require_authenticated_user),
+):
     """One session, with the driver's name and a count of each behavior."""
+
     session = _get_session_or_404(db, session_id)
 
     counts = db.execute(
@@ -222,59 +387,97 @@ def get_session(session_id: uuid.UUID, db: Session = Depends(get_db)):
         .where(BehaviorEvent.session_id == session_id)
         .group_by(BehaviorEvent.behavior)
     ).all()
+
     alerts = db.execute(
         select(func.count())
-        .where(BehaviorEvent.session_id == session_id,
-               BehaviorEvent.alert_triggered.is_(True))
+        .where(
+            BehaviorEvent.session_id == session_id,
+            BehaviorEvent.alert_triggered.is_(True)
+        )
     ).scalar_one()
 
     detail = SessionDetail.model_validate(session)
-    detail.driver_name = session.driver.full_name if session.driver else None
-    detail.behavior_counts = {behavior: n for behavior, n in counts}
+
+    detail.driver_name = (
+        session.driver.full_name if session.driver else None
+    )
+    detail.behavior_counts = {
+        behavior: n for behavior, n in counts
+    }
     detail.event_count = sum(detail.behavior_counts.values())
     detail.alert_count = alerts
+
     return detail
 
 
-@router.get("/sessions/{session_id}/events", response_model=list[EventRead])
+@router.get(
+    "/sessions/{session_id}/events",
+    response_model=list[EventRead],
+)
 def list_session_events(
     session_id: uuid.UUID,
     limit: int = Query(1000, ge=1, le=10000),
     offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
+    current_user=Depends(require_authenticated_user),
 ):
     """The session's events in time order (use limit/offset for long sessions)."""
+
     _get_session_or_404(db, session_id)
+
     return db.execute(
         select(BehaviorEvent)
         .where(BehaviorEvent.session_id == session_id)
-        .order_by(BehaviorEvent.timestamp, BehaviorEvent.event_id)
+        .order_by(
+            BehaviorEvent.timestamp,
+            BehaviorEvent.event_id
+        )
         .limit(limit)
         .offset(offset)
     ).scalars().all()
 
 
-@router.get("/drivers/{driver_id}/sessions", response_model=list[SessionRead],
-            tags=["Drivers"])
-def list_driver_sessions(driver_id: uuid.UUID, db: Session = Depends(get_db)):
+@router.get(
+    "/drivers/{driver_id}/sessions",
+    response_model=list[SessionRead],
+    tags=["Drivers"],
+)
+def list_driver_sessions(
+    driver_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    current_user=Depends(require_authenticated_user),
+):
     """A driver's sessions, newest first."""
+
     if db.get(Driver, driver_id) is None:
         raise HTTPException(status_code=404, detail="Driver not found")
+
     return db.execute(
         select(MonitoringSession)
         .where(MonitoringSession.driver_id == driver_id)
         .order_by(MonitoringSession.started_at.desc())
     ).scalars().all()
 
-@router.get("/drivers/{driver_id}/statistics", response_model=DriverStatistics,
-            tags=["Drivers"])
-def driver_statistics(driver_id: uuid.UUID, db: Session = Depends(get_db)):
+
+@router.get(
+    "/drivers/{driver_id}/statistics",
+    response_model=DriverStatistics,
+    tags=["Drivers"],
+)
+def driver_statistics(
+    driver_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    current_user=Depends(require_authenticated_user),
+):
     """A driver's totals (sessions, driving time, events, alerts, each behavior)
     and the same counts for every session, newest first.
 
     Events are logged about once per second (and on every behavior change),
-    so an event count is roughly the number of seconds spent in that behavior."""
+    so an event count is roughly the number of seconds spent in that behavior.
+    """
+
     driver = db.get(Driver, driver_id)
+
     if driver is None:
         raise HTTPException(status_code=404, detail="Driver not found")
 
@@ -284,35 +487,53 @@ def driver_statistics(driver_id: uuid.UUID, db: Session = Depends(get_db)):
         .order_by(MonitoringSession.started_at.desc())
     ).scalars().all()
 
-    # One query: number of events and alerts per session and behavior
+    # One query: number of events and alerts per session and behavior.
     rows = db.execute(
         select(
             BehaviorEvent.session_id,
             BehaviorEvent.behavior,
             func.count(),
-            func.count().filter(BehaviorEvent.alert_triggered.is_(True)),
+            func.count().filter(
+                BehaviorEvent.alert_triggered.is_(True)
+            ),
         )
-        .join(MonitoringSession,
-              MonitoringSession.session_id == BehaviorEvent.session_id)
+        .join(
+            MonitoringSession,
+            MonitoringSession.session_id == BehaviorEvent.session_id
+        )
         .where(MonitoringSession.driver_id == driver_id)
-        .group_by(BehaviorEvent.session_id, BehaviorEvent.behavior)
+        .group_by(
+            BehaviorEvent.session_id,
+            BehaviorEvent.behavior
+        )
     ).all()
 
     per_session = {}
+
     for session_id, behavior, n, alerts in rows:
-        entry = per_session.setdefault(session_id, {"counts": {}, "alerts": 0})
+        entry = per_session.setdefault(
+            session_id,
+            {"counts": {}, "alerts": 0}
+        )
         entry["counts"][behavior] = n
         entry["alerts"] += alerts
 
     summaries = []
     totals: dict[str, int] = {}
+
     for s in sessions:
-        entry = per_session.get(s.session_id, {"counts": {}, "alerts": 0})
+        entry = per_session.get(
+            s.session_id,
+            {"counts": {}, "alerts": 0}
+        )
+
         summary = SessionSummary.model_validate(s)
         summary.behavior_counts = entry["counts"]
         summary.event_count = sum(entry["counts"].values())
         summary.alert_count = entry["alerts"]
+
         summaries.append(summary)
+
         for behavior, n in entry["counts"].items():
             totals[behavior] = totals.get(behavior, 0) + n
 
@@ -321,11 +542,17 @@ def driver_statistics(driver_id: uuid.UUID, db: Session = Depends(get_db)):
         full_name=driver.full_name,
         is_active=driver.is_active,
         total_sessions=len(sessions),
-        completed_sessions=sum(1 for s in sessions if s.status == "completed"),
-        total_driving_seconds=sum(s.duration_seconds or 0 for s in sessions),
+        completed_sessions=sum(
+            1 for s in sessions if s.status == "completed"
+        ),
+        total_driving_seconds=sum(
+            s.duration_seconds or 0 for s in sessions
+        ),
         last_session_at=sessions[0].started_at if sessions else None,
         total_events=sum(totals.values()),
-        total_alerts=sum(x.alert_count for x in summaries),
+        total_alerts=sum(
+            x.alert_count for x in summaries
+        ),
         behavior_counts=totals,
         sessions=summaries,
     )

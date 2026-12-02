@@ -1,3 +1,4 @@
+
 """Endpoints that feed the whole R dashboard (Overview, Statistics,
 Session Explorer, Live Monitor) and the statistics script.
 
@@ -18,6 +19,7 @@ from sqlalchemy.orm import Session
 
 from backend.app.database import get_db
 from backend.app.models import BehaviorEvent, Driver, MonitoringSession
+from backend.app.routers.auth import require_authenticated_user
 
 router = APIRouter(tags=["Dashboard"])
 
@@ -25,6 +27,7 @@ router = APIRouter(tags=["Dashboard"])
 # ---------------------------------------------------------------------------
 # Response shapes (kept here so this file does not touch schemas.py)
 # ---------------------------------------------------------------------------
+
 class SessionListItem(BaseModel):
     session_id: uuid.UUID
     session_code: str
@@ -40,6 +43,7 @@ class SessionListItem(BaseModel):
 
 class ExportedEvent(BaseModel):
     """One event with the same information as one CSV row, plus the driver."""
+
     session_code: str
     driver_name: str | None
     identity_status: str
@@ -69,39 +73,58 @@ class LiveState(BaseModel):
     started_at: datetime | None = None
     last_event_at: datetime | None = None
     seconds_since_last_event: float | None = None
-    recent_events: list[LiveEvent] = []          # newest first
+    recent_events: list[LiveEvent] = []
 
 
 # ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
+
 @router.get("/sessions", response_model=list[SessionListItem], tags=["Sessions"])
 def list_sessions(
-    driver_id: uuid.UUID | None = Query(None, description="Only this driver's sessions"),
-    identity_status: str | None = Query(None, description="recognized, unknown or manual"),
-    status: str | None = Query(None, description="running, completed or interrupted"),
+    driver_id: uuid.UUID | None = Query(
+        None, description="Only this driver's sessions"
+    ),
+    identity_status: str | None = Query(
+        None, description="recognized, unknown or manual"
+    ),
+    status: str | None = Query(
+        None, description="running, completed or interrupted"
+    ),
     db: Session = Depends(get_db),
+    current_user=Depends(require_authenticated_user),
 ):
     """Every session (newest first), with the driver's name."""
+
     query = (
         select(MonitoringSession, Driver.full_name)
         .outerjoin(Driver, Driver.driver_id == MonitoringSession.driver_id)
         .order_by(MonitoringSession.started_at.desc())
     )
+
     if driver_id is not None:
         query = query.where(MonitoringSession.driver_id == driver_id)
+
     if identity_status is not None:
-        query = query.where(MonitoringSession.identity_status == identity_status)
+        query = query.where(
+            MonitoringSession.identity_status == identity_status
+        )
+
     if status is not None:
         query = query.where(MonitoringSession.status == status)
 
     return [
         SessionListItem(
-            session_id=s.session_id, session_code=s.session_code,
-            driver_id=s.driver_id, driver_name=name,
-            identity_status=s.identity_status, started_at=s.started_at,
-            ended_at=s.ended_at, duration_seconds=s.duration_seconds,
-            status=s.status, termination_reason=s.termination_reason,
+            session_id=s.session_id,
+            session_code=s.session_code,
+            driver_id=s.driver_id,
+            driver_name=name,
+            identity_status=s.identity_status,
+            started_at=s.started_at,
+            ended_at=s.ended_at,
+            duration_seconds=s.duration_seconds,
+            status=s.status,
+            termination_reason=s.termination_reason,
         )
         for s, name in db.execute(query).all()
     ]
@@ -109,12 +132,18 @@ def list_sessions(
 
 @router.get("/events/export", response_model=list[ExportedEvent])
 def export_events(
-    driver_id: uuid.UUID | None = Query(None, description="Only this driver's sessions"),
+    driver_id: uuid.UUID | None = Query(
+        None, description="Only this driver's sessions"
+    ),
     db: Session = Depends(get_db),
+    current_user=Depends(require_authenticated_user),
 ):
     """All events of all sessions, ordered by session and time.
+
     The dashboard and run_statistics.R turn this into the same table
-    they used to read from the CSV files."""
+    they used to read from the CSV files.
+    """
+
     query = (
         select(
             MonitoringSession.session_code,
@@ -127,50 +156,85 @@ def export_events(
             BehaviorEvent.confidence,
             BehaviorEvent.alert_triggered,
         )
-        .join(MonitoringSession, MonitoringSession.session_id == BehaviorEvent.session_id)
-        .outerjoin(Driver, Driver.driver_id == MonitoringSession.driver_id)
-        .order_by(MonitoringSession.session_code, BehaviorEvent.timestamp,
-                  BehaviorEvent.event_id)
+        .join(
+            MonitoringSession,
+            MonitoringSession.session_id == BehaviorEvent.session_id,
+        )
+        .outerjoin(
+            Driver,
+            Driver.driver_id == MonitoringSession.driver_id,
+        )
+        .order_by(
+            MonitoringSession.session_code,
+            BehaviorEvent.timestamp,
+            BehaviorEvent.event_id,
+        )
     )
+
     if driver_id is not None:
         query = query.where(MonitoringSession.driver_id == driver_id)
 
     return [
         ExportedEvent(
-            session_code=code, driver_name=name, identity_status=ident,
-            timestamp=ts, behavior=behavior, ear=ear, head_pose=head,
-            confidence=conf, alert_triggered=alert,
+            session_code=code,
+            driver_name=name,
+            identity_status=ident,
+            timestamp=ts,
+            behavior=behavior,
+            ear=ear,
+            head_pose=head,
+            confidence=conf,
+            alert_triggered=alert,
         )
-        for code, name, ident, ts, behavior, ear, head, conf, alert in db.execute(query).all()
+        for code, name, ident, ts, behavior, ear, head, conf, alert
+        in db.execute(query).all()
     ]
 
 
 @router.get("/live/state", response_model=LiveState)
 def live_state(
-    recent: int = Query(15, ge=1, le=100, description="How many recent events to return"),
+    recent: int = Query(
+        15, ge=1, le=100,
+        description="How many recent events to return",
+    ),
     db: Session = Depends(get_db),
+    current_user=Depends(require_authenticated_user),
 ):
     """The newest session (running if there is one) and its latest events.
-    The camera sends events every few seconds, so 'live' is a few seconds behind."""
+
+    The camera sends events every few seconds, so 'live' is a few seconds behind.
+    """
+
     row = db.execute(
         select(MonitoringSession, Driver.full_name)
-        .outerjoin(Driver, Driver.driver_id == MonitoringSession.driver_id)
-        .order_by((MonitoringSession.status == "running").desc(),
-                  MonitoringSession.started_at.desc())
+        .outerjoin(
+            Driver,
+            Driver.driver_id == MonitoringSession.driver_id,
+        )
+        .order_by(
+            (MonitoringSession.status == "running").desc(),
+            MonitoringSession.started_at.desc(),
+        )
         .limit(1)
     ).first()
+
     if row is None:
         return LiveState(has_session=False)
 
     session, name = row
+
     events = db.execute(
         select(BehaviorEvent)
         .where(BehaviorEvent.session_id == session.session_id)
-        .order_by(BehaviorEvent.timestamp.desc(), BehaviorEvent.event_id.desc())
+        .order_by(
+            BehaviorEvent.timestamp.desc(),
+            BehaviorEvent.event_id.desc(),
+        )
         .limit(recent)
     ).scalars().all()
 
     last = events[0].timestamp if events else None
+
     return LiveState(
         has_session=True,
         session_code=session.session_code,
@@ -180,12 +244,19 @@ def live_state(
         started_at=session.started_at,
         last_event_at=last,
         seconds_since_last_event=(
-            (datetime.now(timezone.utc) - last).total_seconds() if last else None
+            (datetime.now(timezone.utc) - last).total_seconds()
+            if last
+            else None
         ),
         recent_events=[
-            LiveEvent(timestamp=e.timestamp, behavior=e.behavior, ear=e.ear,
-                      head_pose=e.head_pose, confidence=e.confidence,
-                      alert_triggered=e.alert_triggered)
+            LiveEvent(
+                timestamp=e.timestamp,
+                behavior=e.behavior,
+                ear=e.ear,
+                head_pose=e.head_pose,
+                confidence=e.confidence,
+                alert_triggered=e.alert_triggered,
+            )
             for e in events
         ],
     )

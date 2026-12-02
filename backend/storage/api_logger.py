@@ -19,6 +19,8 @@ from datetime import datetime, timezone
 
 import httpx
 
+from backend.app.config import settings
+
 
 TIMEOUT_SECONDS = 5.0
 MAX_BATCH = 500
@@ -47,9 +49,13 @@ class ApiLogger:
         self.online = False
         self.sent = 0
 
+        # Every camera request automatically includes the service API key.
         self._client = httpx.Client(
             base_url=self.base_url,
-            timeout=TIMEOUT_SECONDS
+            timeout=TIMEOUT_SECONDS,
+            headers={
+                "X-Camera-API-Key": settings.camera_api_key
+            }
         )
 
         self._queue = deque()
@@ -76,7 +82,7 @@ class ApiLogger:
 
         try:
             resp = self._client.get(
-                "/drivers",
+                "/drivers/camera/lookup",
                 params={"search": name}
             )
             resp.raise_for_status()

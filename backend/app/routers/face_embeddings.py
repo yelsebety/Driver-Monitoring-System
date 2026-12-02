@@ -1,5 +1,5 @@
 
-"""Face embedding endpoints: register, list, deactivate and retrieve embeddings for recognition."""
+"""Face embedding endpoints: register, list, deactivate and retrieve embeddings."""
 
 import uuid
 
@@ -14,12 +14,13 @@ from backend.app.schemas import (
     FaceEmbeddingRead,
     FaceEmbeddingVectorRead,
 )
+from backend.app.routers.auth import require_admin, require_camera_service
 
 router = APIRouter(tags=["Face Embeddings"])
 
 
 # ---------------------------------------------------------------------------
-# Register a face embedding
+# Register a face embedding - ADMIN ONLY
 # ---------------------------------------------------------------------------
 
 @router.post(
@@ -31,6 +32,7 @@ def create_face_embedding(
     driver_id: uuid.UUID,
     data: FaceEmbeddingCreate,
     db: Session = Depends(get_db),
+    current_user=Depends(require_admin),
 ):
     """Register a generated face embedding for an existing active driver."""
 
@@ -60,7 +62,7 @@ def create_face_embedding(
 
 
 # ---------------------------------------------------------------------------
-# List a driver's face embeddings (metadata only)
+# List a driver's face embeddings - ADMIN ONLY
 # ---------------------------------------------------------------------------
 
 @router.get(
@@ -71,6 +73,7 @@ def list_face_embeddings(
     driver_id: uuid.UUID,
     include_inactive: bool = False,
     db: Session = Depends(get_db),
+    current_user=Depends(require_admin),
 ):
     """List a driver's face embeddings without exposing their vectors."""
 
@@ -92,7 +95,7 @@ def list_face_embeddings(
 
 
 # ---------------------------------------------------------------------------
-# Deactivate a face embedding
+# Deactivate a face embedding - ADMIN ONLY
 # ---------------------------------------------------------------------------
 
 @router.delete(
@@ -102,6 +105,7 @@ def list_face_embeddings(
 def deactivate_face_embedding(
     embedding_id: uuid.UUID,
     db: Session = Depends(get_db),
+    current_user=Depends(require_admin),
 ):
     """Deactivate an embedding without permanently deleting it."""
 
@@ -122,7 +126,7 @@ def deactivate_face_embedding(
 
 
 # ---------------------------------------------------------------------------
-# Get active embeddings for facial recognition
+# Get active embeddings for facial recognition - CAMERA SERVICE ONLY
 # ---------------------------------------------------------------------------
 
 @router.get(
@@ -131,10 +135,11 @@ def deactivate_face_embedding(
 )
 def get_recognition_embeddings(
     db: Session = Depends(get_db),
+    camera_service=Depends(require_camera_service),
 ):
     """Return active embeddings belonging to active drivers.
 
-    Intended for the facial recognition service.
+    Intended exclusively for the authenticated facial recognition service.
     """
 
     query = (

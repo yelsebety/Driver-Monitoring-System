@@ -1,35 +1,42 @@
-"""Reads settings (like the database address) from the .env file.
 
-The .env file lives in the project root and is never pushed to GitHub,
-so passwords never appear in the code.
-"""
+"""Reads settings from the project root .env file."""
 
 from pathlib import Path
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
 class Settings(BaseSettings):
-    # Must match the line in .env:  DATABASE_URL=postgresql://...
+    # Database
     database_url: str
+
+    # Dashboard authentication
+    jwt_secret_key: str = Field(min_length=32)
+    access_token_expire_minutes: int = Field(default=30, gt=0, le=1440)
+
+    # Camera service authentication
+    camera_api_key: str = Field(min_length=32)
 
     model_config = SettingsConfigDict(
         env_file=PROJECT_ROOT / ".env",
         env_file_encoding="utf-8",
-        extra="ignore",          # other lines in .env are allowed
+        extra="ignore",
     )
 
     @property
     def sqlalchemy_url(self) -> str:
-        """Neon gives 'postgresql://...'. SQLAlchemy must be told to use the
-        psycopg (version 3) driver, so we turn it into 'postgresql+psycopg://...'."""
+        """Convert PostgreSQL URL to the psycopg 3 SQLAlchemy format."""
         url = self.database_url.strip()
+
         if url.startswith("postgres://"):
             url = "postgresql://" + url[len("postgres://"):]
+
         if url.startswith("postgresql://"):
             url = "postgresql+psycopg://" + url[len("postgresql://"):]
+
         return url
 
 
