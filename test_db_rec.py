@@ -13,6 +13,7 @@ TEST_IMAGES = [
     "models/test-images/ck.jpg",
     "models/test-images/aliimage.jpeg",
     "models/test-images/alii2.jpeg",
+    "models/test-images/ali3.jpeg",
 ]
 
 

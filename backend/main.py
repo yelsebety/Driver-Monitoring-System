@@ -1,3 +1,4 @@
+
 import argparse
 import time
 
@@ -8,6 +9,7 @@ from backend.core.behavior_classifier import BehaviorClassifier
 from backend.core.camera import Camera, load_config
 from backend.core.ear_calculator import EarTracker, average_ear
 from backend.core.face_mesh import FaceMesh
+from backend.core.face_recognition import FaceRecognizer
 from backend.core.head_pose import HeadPoseEstimator
 from backend.core.object_detector import ObjectDetector
 from backend.storage.api_logger import ApiLogger
@@ -15,18 +17,32 @@ from backend.storage.csv_logger import CsvLogger
 from backend.utils.proximity import compute_regions
 
 
+# -------------------------------------------------
+# AUTOMATIC FACE RECOGNITION SETTINGS
+# -------------------------------------------------
+
+RECOGNITION_THRESHOLD = 0.55
+RECOGNITION_INTERVAL = 0.5
+REQUIRED_CONSECUTIVE_MATCHES = 5
+RECOGNITION_TIMEOUT_SECONDS = 30
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description="Driver Monitoring System")
+
     parser.add_argument(
         "--driver",
         help='Full name of the registered driver, e.g. --driver "Ali Ahmed". '
-             "Without it, the session is saved as 'unknown'.",
+             "Without it, the session is saved as 'unknown' unless "
+             "automatic recognition identifies the driver.",
     )
+
     parser.add_argument(
         "--no-api",
         action="store_true",
         help="Do not send anything to the API (CSV only, like before).",
     )
+
     return parser.parse_args()
 
 
@@ -44,6 +60,10 @@ def main():
         "alert_manager",
         {"sound_enabled": True, "cooldown_seconds": 3.0}
     )
+
+    # -------------------------------------------------
+    # INITIALIZE CAMERA AND MONITORING COMPONENTS
+    # -------------------------------------------------
 
     cam = Camera(
         cam_cfg["index"],
@@ -82,7 +102,10 @@ def main():
         cooldown_seconds=alert_cfg["cooldown_seconds"],
     )
 
-    # One new session file (S01, S02, ...) per run
+    # -------------------------------------------------
+    # CSV LOGGER
+    # -------------------------------------------------
+
     log_cfg = cfg.get(
         "logging",
         {
@@ -99,8 +122,7 @@ def main():
     print(f"Logging session {logger.session_id} to {logger.path}")
 
     # -------------------------------------------------
-    # DATABASE (through the FastAPI backend)
-    # The CSV above is always written; the database is extra.
+    # DATABASE LOGGER
     # -------------------------------------------------
 
     api_cfg = cfg.get("api", {})
@@ -112,21 +134,115 @@ def main():
     )
 
     driver_id = None
+    driver_name = None
     identity_status = "unknown"
 
-    if args.driver:
+    # Supplying --driver means manual identification takes priority.
+    manual_mode = bool(args.driver)
+
+    if manual_mode:
+
         driver_id, driver_name = api.find_driver(args.driver)
+
         if driver_id:
             identity_status = "manual"
-            print(f"Driver: {driver_name}")
-        else:
-            print("Driver not found: this session is saved as 'unknown'.")
+            print(f"[IDENTITY] Manual driver selected: {driver_name}")
 
+        else:
+            print(
+                "[IDENTITY] Manual driver was not found. "
+                "Session will remain unknown."
+            )
+
+    # Create the session before automatic recognition.
     api.start(
         session_code=logger.session_id,
         identity_status=identity_status,
         driver_id=driver_id,
     )
+
+    # -------------------------------------------------
+    # AUTOMATIC DRIVER RECOGNITION INITIALIZATION
+    # -------------------------------------------------
+
+    face_recognizer = None
+
+    recognition_candidate_id = None
+    recognition_candidate_count = 0
+
+    last_recognition_time = 0.0
+    recognition_started_at = None
+    recognition_timed_out = False
+
+    identity_assigned = identity_status in ("manual", "recognized")
+
+    if not manual_mode and api.enabled and api.session_id is not None:
+
+        print("[IDENTITY] Initializing automatic recognition...")
+
+        try:
+
+            # Load YuNet and SFace once.
+            face_recognizer = FaceRecognizer(
+                threshold=RECOGNITION_THRESHOLD
+            )
+
+            # Fetch active embeddings once at startup.
+            embedding_records = api.get_recognition_embeddings()
+
+            if embedding_records:
+
+                face_recognizer.load_database_embeddings(
+                    embedding_records
+                )
+
+                if face_recognizer.database_embeddings:
+
+                    recognition_started_at = time.monotonic()
+
+                    print("[IDENTITY] Automatic recognition enabled.")
+                    print(
+                        f"[IDENTITY] Recognition timeout: "
+                        f"{RECOGNITION_TIMEOUT_SECONDS} seconds."
+                    )
+
+                else:
+
+                    face_recognizer = None
+
+                    print(
+                        "[IDENTITY] No valid embeddings available. "
+                        "Session will remain unknown."
+                    )
+
+            else:
+
+                face_recognizer = None
+
+                print(
+                    "[IDENTITY] No active embeddings retrieved. "
+                    "Session will remain unknown."
+                )
+
+        except Exception as e:
+
+            face_recognizer = None
+
+            print(
+                "[IDENTITY] Could not initialize recognition: "
+                f"{type(e).__name__}: {e}"
+            )
+
+    elif manual_mode:
+
+        print("[IDENTITY] Automatic recognition skipped (manual mode).")
+
+    elif not api.enabled:
+
+        print(
+            "[IDENTITY] API unavailable or disabled. "
+            "Automatic recognition skipped."
+        )
 
     # -------------------------------------------------
     # AUTOMATIC SHUTDOWN CONFIGURATION
@@ -137,13 +253,16 @@ def main():
     missing_face_since = None
     auto_shutdown = False
 
-    # Why the session ended (saved in the database)
     termination_reason = "manual_stop"
 
     print("Driver Monitoring System Running...")
     print("1. Look straight ahead and press 'c' to calibrate head pose.")
     print("2. Press 'q' to quit.")
     print("3. System automatically shuts down after 10 seconds without a face.")
+
+    # -------------------------------------------------
+    # MAIN CAMERA LOOP
+    # -------------------------------------------------
 
     while True:
 
@@ -164,11 +283,13 @@ def main():
 
         if points is None:
 
-            # Start the timer when the face first disappears.
             if missing_face_since is None:
+
                 missing_face_since = time.monotonic()
 
-                print("Face missing. Starting 10-second shutdown timer...")
+                print(
+                    "Face missing. Starting 10-second shutdown timer..."
+                )
 
             missing_duration = (
                 time.monotonic() - missing_face_since
@@ -187,8 +308,122 @@ def main():
 
         else:
 
-            # Face detected again: reset the timer.
             missing_face_since = None
+
+        # -------------------------------------------------
+        # AUTOMATIC DRIVER RECOGNITION
+        # -------------------------------------------------
+
+        if (
+            face_recognizer is not None
+            and not identity_assigned
+            and not recognition_timed_out
+        ):
+
+            current_time = time.monotonic()
+
+            # Check timeout regardless of whether a face is visible.
+            if (
+                recognition_started_at is not None
+                and current_time - recognition_started_at
+                >= RECOGNITION_TIMEOUT_SECONDS
+            ):
+
+                recognition_timed_out = True
+
+                recognition_candidate_id = None
+                recognition_candidate_count = 0
+
+                print(
+                    "[IDENTITY] Recognition timed out after "
+                    f"{RECOGNITION_TIMEOUT_SECONDS} seconds. "
+                    "Session will remain unknown."
+                )
+
+            # Attempt recognition at the configured interval.
+            elif (
+                points is not None
+                and current_time - last_recognition_time
+                >= RECOGNITION_INTERVAL
+            ):
+
+                last_recognition_time = current_time
+
+                try:
+
+                    result = face_recognizer.recognize(frame)
+
+                    if result["recognized"]:
+
+                        current_driver_id = result["driver_id"]
+                        recognition_score = result["score"]
+
+                        # Count consecutive matches for the same driver.
+                        if current_driver_id == recognition_candidate_id:
+
+                            recognition_candidate_count += 1
+
+                        else:
+
+                            recognition_candidate_id = current_driver_id
+                            recognition_candidate_count = 1
+
+                        print(
+                            f"[IDENTITY] Candidate match: "
+                            f"{recognition_candidate_count}/"
+                            f"{REQUIRED_CONSECUTIVE_MATCHES}, "
+                            f"score: {recognition_score:.4f}"
+                        )
+
+                        # Assign driver only after stable recognition.
+                        if (
+                            recognition_candidate_count
+                            >= REQUIRED_CONSECUTIVE_MATCHES
+                        ):
+
+                            print(
+                                "[IDENTITY] Stable match confirmed. "
+                                "Updating session..."
+                            )
+
+                            success = api.update_identity(
+                                current_driver_id,
+                                recognition_score
+                            )
+
+                            if success:
+
+                                identity_assigned = True
+
+                                print(
+                                    "[IDENTITY] Driver successfully "
+                                    f"assigned: {current_driver_id}"
+                                )
+
+                            else:
+
+                                print(
+                                    "[IDENTITY] API identity update "
+                                    "failed. Will retry recognition."
+                                )
+
+                    else:
+
+                        # Unknown driver or no detected face:
+                        # reset consecutive match counter.
+                        recognition_candidate_id = None
+                        recognition_candidate_count = 0
+
+                except Exception as e:
+
+                    print(
+                        "[IDENTITY] Recognition error: "
+                        f"{type(e).__name__}: {e}"
+                    )
+
+                    # Disable recognition to avoid repeatedly
+                    # interrupting the monitoring application.
+                    face_recognizer = None
 
         # -------------------------------------------------
         # INITIALIZE FRAME DETECTION VALUES
@@ -212,6 +447,7 @@ def main():
             pose_res = pose_est.estimate(points, w, h)
 
             if pose_res is not None:
+
                 pitch, yaw, _ = pose_res
                 head_label = pose_est.classify(pitch, yaw)
 
@@ -221,8 +457,6 @@ def main():
 
         detections = obj_det.detect(frame)
 
-        # Where the mouth and face are:
-        # objects away from them are ignored.
         regions = compute_regions(points)
 
         state, reason = classifier.update(
@@ -232,7 +466,6 @@ def main():
             regions
         )
 
-        # Trigger audio and visual alerts based on behavior.
         alert_mgr.trigger(state)
 
         # -------------------------------------------------
@@ -247,7 +480,6 @@ def main():
             alert=(state != "Normal"),
         )
 
-        # The same row goes to the CSV and (in the background) to the database
         if logger.log(**row):
             api.add(**row)
 
@@ -341,13 +573,70 @@ def main():
             2,
         )
 
-        # Database status at the bottom of the window
-        if api.enabled:
-            db_text = (f"DB: {api.session_code} saved ({api.sent} events)"
-                       if api.online else "DB: offline - saving to CSV")
-            db_color = (0, 255, 0) if api.online else (0, 0, 255)
+        # -------------------------------------------------
+        # IDENTITY STATUS ON HUD
+        # -------------------------------------------------
+
+        if api.identity_status == "manual":
+
+            identity_text = f"Driver: {driver_name or 'Manual'}"
+
+        elif api.identity_status == "recognized":
+
+            identity_text = f"Driver: {str(api.driver_id)[:8]}"
+
+        elif recognition_timed_out:
+
+            identity_text = "Driver: Unknown (Recognition timed out)"
+
+        elif recognition_candidate_count > 0:
+
+            identity_text = (
+                f"Identifying: "
+                f"{recognition_candidate_count}/"
+                f"{REQUIRED_CONSECUTIVE_MATCHES}"
+            )
+
+        elif face_recognizer is not None:
+
+            identity_text = "Driver: Unknown"
+
         else:
-            db_text, db_color = "DB: off - CSV only", (200, 200, 200)
+
+            identity_text = "Driver: Recognition unavailable"
+
+        cv2.putText(
+            frame,
+            identity_text,
+            (10, 140),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            (255, 255, 255),
+            2,
+        )
+
+        # -------------------------------------------------
+        # DATABASE STATUS
+        # -------------------------------------------------
+
+        if api.enabled:
+
+            db_text = (
+                f"DB: {api.session_code} saved ({api.sent} events)"
+                if api.online
+                else "DB: offline - saving to CSV"
+            )
+
+            db_color = (
+                (0, 255, 0)
+                if api.online
+                else (0, 0, 255)
+            )
+
+        else:
+
+            db_text = "DB: off - CSV only"
+            db_color = (200, 200, 200)
 
         cv2.putText(
             frame,
@@ -367,6 +656,7 @@ def main():
             break
 
         if key == ord("c"):
+
             pose_est.calibrate()
             print("Head pose calibrated.")
 
@@ -384,9 +674,10 @@ def main():
 
     logger.close()
 
-    # Same rule for the database: after an auto-shutdown the final no-face
-    # rows are dropped, then the session is closed with its reason
-    api.stop(termination_reason, drop_trailing_no_face=auto_shutdown)
+    api.stop(
+        termination_reason,
+        drop_trailing_no_face=auto_shutdown
+    )
 
     face_mesh.close()
     cam.release()

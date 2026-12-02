@@ -23,7 +23,7 @@ class FaceRecognizer:
         self,
         yunet_model="models/face_detection_yunet_2023mar.onnx",
         sface_model="models/face_recognition_sface_2021dec.onnx",
-        threshold=0.363,
+        threshold=0.55,
     ):
         self.yunet_model = Path(yunet_model)
         self.sface_model = Path(sface_model)
@@ -99,13 +99,6 @@ class FaceRecognizer:
     def load_database_embeddings(self, records):
         """
         Load active driver embeddings returned by the API.
-
-        Expected record format:
-        {
-            "driver_id": "...",
-            "embedding": [128 float values],
-            ...
-        }
         """
 
         prepared_embeddings = []
@@ -117,7 +110,10 @@ class FaceRecognizer:
             if not driver_id or embedding is None:
                 continue
 
-            vector = np.asarray(embedding, dtype=np.float32).flatten()
+            vector = np.asarray(
+                embedding,
+                dtype=np.float32
+            ).flatten()
 
             if vector.shape != (128,):
                 continue
@@ -149,11 +145,10 @@ class FaceRecognizer:
                 "score": float or None,
                 "recognized": bool
             }
-
-        A match must reach the configured threshold.
         """
 
         if not self.database_embeddings:
+            print("[IDENTITY] No registered drivers available.")
             return {
                 "driver_id": None,
                 "score": None,
@@ -163,6 +158,7 @@ class FaceRecognizer:
         live_embedding = self.get_embedding(frame)
 
         if live_embedding is None:
+            print("[IDENTITY] No face detected.")
             return {
                 "driver_id": None,
                 "score": None,
@@ -192,6 +188,7 @@ class FaceRecognizer:
                 best_scores[driver_id] = score
 
         if not best_scores:
+            print("[IDENTITY] No valid embeddings available.")
             return {
                 "driver_id": None,
                 "score": None,
@@ -204,13 +201,28 @@ class FaceRecognizer:
         )
 
         best_score = best_scores[best_driver_id]
+        similarity_percentage = best_score * 100
 
         if best_score >= self.threshold:
+            print(
+                f"[IDENTITY] Similarity: "
+                f"{similarity_percentage:.2f}% "
+                f"| Status: RECOGNIZED "
+                f"| Driver: {best_driver_id}"
+            )
+
             return {
                 "driver_id": best_driver_id,
                 "score": best_score,
                 "recognized": True,
             }
+
+        print(
+            f"[IDENTITY] Similarity: "
+            f"{similarity_percentage:.2f}% "
+            f"| Status: UNKNOWN "
+            f"| Threshold: {self.threshold * 100:.2f}%"
+        )
 
         return {
             "driver_id": None,
