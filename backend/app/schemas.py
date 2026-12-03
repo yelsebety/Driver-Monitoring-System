@@ -94,10 +94,12 @@ class DriverRead(BaseModel):
 # so a time from Cairo is never mistaken for UTC.
 
 Behavior = Literal["Normal", "Drowsy", "Distracted", "Using Phone", "Eating", "Drinking"]
-IdentityStatus = Literal["recognized", "unknown", "manual"]
+IdentityStatus = Literal["recognized", "unknown", "manual", "login"]
 TerminationReason = Literal[
-    "manual_stop", "face_missing_timeout", "camera_failure", "system_interruption", "other"
+    "manual_stop", "face_missing_timeout", "camera_failure", "system_interruption",
+    "driver_changed", "other"
 ]
+VerificationStatus = Literal["pending", "verified", "mismatch", "not_verified", "reviewed"]
 
 MAX_EVENTS_PER_BATCH = 500
 
@@ -105,7 +107,8 @@ MAX_EVENTS_PER_BATCH = 500
 class SessionStart(BaseModel):
     """What the camera program sends to START a session (POST /sessions/start)."""
     identity_status: IdentityStatus = Field(
-        description="'recognized' by face, 'manual' (a person chose the driver) or 'unknown'")
+        description="'login' (the driver pressed Start in My dashboard), 'recognized' by face, "
+                    "'manual' (a person chose the driver) or 'unknown'")
     driver_id: uuid.UUID | None = Field(
         default=None, description="Required unless identity_status is 'unknown'")
     recognition_score: float | None = Field(default=None, ge=-1, le=1)
@@ -175,6 +178,8 @@ class SessionRead(BaseModel):
     duration_seconds: int | None
     status: str
     termination_reason: str | None
+    verification_status: str | None = None     # only for sessions started with a login
+    observed_driver_id: uuid.UUID | None = None
 
 
 class SessionDetail(SessionRead):
@@ -380,3 +385,49 @@ class UserRead(BaseModel):
     driver_name: str | None = None
     is_active: bool
     created_at: datetime
+
+
+# ---------------------------------------------------------------------------
+# Driver-started sessions (Start / End in "My dashboard")
+# ---------------------------------------------------------------------------
+
+class CameraCommand(BaseModel):
+    """What the camera program should do now (GET /camera/command)."""
+    action: Literal["none", "start", "stop"] = "none"
+    driver_id: uuid.UUID | None = None
+    driver_name: str | None = None
+    session_id: uuid.UUID | None = None
+
+
+class MySessionState(BaseModel):
+    """The Start / End card of a driver (GET /me/session)."""
+    camera_online: bool
+    camera_busy: bool                    # another driver's session is running
+    state: Literal["idle", "starting", "running", "stopping"]
+    session: SessionRead | None = None
+    message: str
+
+
+class CameraStatus(BaseModel):
+    """For the staff: is the camera program connected, and what is it doing?"""
+    online: bool
+    seconds_since_seen: float | None
+    active_session_id: uuid.UUID | None = None
+    pending_action: str | None = None
+
+
+class VerificationUpdate(BaseModel):
+    """The camera reports who it sees in a driver-started session."""
+    verification_status: Literal["verified", "mismatch", "not_verified"]
+    observed_driver_id: uuid.UUID | None = None
+    recognition_score: float | None = Field(default=None, ge=-1, le=1)
+
+
+class ReviewDecision(BaseModel):
+    """Admin: who really drove this session."""
+    driver_id: uuid.UUID
+
+
+class ReviewItem(SessionRead):
+    driver_name: str | None = None
+    observed_driver_name: str | None = None

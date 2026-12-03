@@ -322,6 +322,7 @@ dashboard_body_server <- function(input, output, session, stats, api_up, load_ev
       Status = ss$status,
       `End reason` = ifelse(is.na(ss$termination_reason), "", ss$termination_reason),
       Score = ifelse(is.na(ss$score), "-", sprintf("%.0f", ss$score)),
+      `Face check` = verification_label(ss$verification_status),
       Events = ss$event_count,
       Alerts = ss$alert_count,
       Drowsy = ss$Drowsy,

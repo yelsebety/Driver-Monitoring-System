@@ -14,6 +14,10 @@ SESSION SCORE
     share of time. A session needs at least MIN_EVENTS events (about 30 s of
     driving) to get a score, and a session that is still running gets none.
 
+    A session a driver started from "My dashboard" counts only once the camera
+    VERIFIED the face (or an admin reviewed it): sessions where the face was
+    another driver, nobody known, or never checked get no score.
+
 DRIVER SCORE
     The mean of the driver's session scores, with a 95% confidence interval
     (t distribution): mean +/- t(0.975, n-1) x sd / sqrt(n).
@@ -60,10 +64,15 @@ def t_975(df: int) -> float:
     return _T975[max(k for k in _T975 if k <= df)]
 
 
-def session_score(counts: dict[str, int], status: str = "completed") -> float | None:
-    """0-100 for one session, or None (still running, or too short to judge)."""
+SCORED_VERIFICATION = (None, "verified", "reviewed")
+
+
+def session_score(counts: dict[str, int], status: str = "completed",
+                  verification_status: str | None = None) -> float | None:
+    """0-100 for one session, or None (still running, too short to judge, or
+    the driver was not verified)."""
     total = sum(counts.values())
-    if status == "running" or total < MIN_EVENTS:
+    if status == "running" or total < MIN_EVENTS or verification_status not in SCORED_VERIFICATION:
         return None
     penalty = sum(w * counts.get(b, 0) for b, w in WEIGHTS.items()) / total
     return round(max(0.0, 100.0 * (1.0 - penalty)), 1)
@@ -94,6 +103,7 @@ def all_driver_scores(db: Session) -> dict[uuid.UUID, list[float]]:
             MonitoringSession.session_id,
             MonitoringSession.status,
             MonitoringSession.started_at,
+            MonitoringSession.verification_status,
             BehaviorEvent.behavior,
             func.count(),
         )
@@ -105,21 +115,23 @@ def all_driver_scores(db: Session) -> dict[uuid.UUID, list[float]]:
             MonitoringSession.session_id,
             MonitoringSession.status,
             MonitoringSession.started_at,
+            MonitoringSession.verification_status,
             BehaviorEvent.behavior,
         )
     ).all()
 
     sessions: dict[uuid.UUID, dict] = {}
-    for driver_id, session_id, status, started_at, behavior, n in rows:
+    for driver_id, session_id, status, started_at, verification, behavior, n in rows:
         s = sessions.setdefault(session_id, {"driver_id": driver_id, "status": status,
-                                             "started_at": started_at, "counts": {}})
+                                             "started_at": started_at,
+                                             "verification": verification, "counts": {}})
         s["counts"][behavior] = n
 
     scores: dict[uuid.UUID, list[float]] = {
         d: [] for d in db.execute(select(Driver.driver_id).where(Driver.is_active.is_(True))).scalars()
     }
     for s in sorted(sessions.values(), key=lambda s: s["started_at"]):
-        score = session_score(s["counts"], s["status"])
+        score = session_score(s["counts"], s["status"], s["verification"])
         if score is not None:
             scores.setdefault(s["driver_id"], []).append(score)
     return scores

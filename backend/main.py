@@ -10,8 +10,10 @@ from backend.core.ear_calculator import EarTracker, average_ear
 from backend.core.face_mesh import FaceMesh
 from backend.core.face_recognition import FaceRecognizer
 from backend.core.head_pose import HeadPoseEstimator
+from backend.core.identity_verifier import IdentityVerifier
 from backend.core.object_detector import ObjectDetector
 from backend.storage.api_logger import ApiLogger
+from backend.storage.camera_link import CameraLink
 from backend.storage.csv_logger import CsvLogger
 from backend.utils.proximity import compute_regions
 
@@ -21,17 +23,18 @@ from backend.utils.proximity import compute_regions
 # -------------------------------------------------
 
 RECOGNITION_THRESHOLD = 0.55
-RECOGNITION_INTERVAL = 0.5
-REQUIRED_CONSECUTIVE_MATCHES = 5
-RECOGNITION_TIMEOUT_SECONDS = 30
 
 
 # -------------------------------------------------
-# SESSION LIFECYCLE SETTINGS
+# SESSION LIFECYCLE
+# A session starts when a driver presses Start in "My dashboard" and ends
+# when they press End, when nobody is in front of the camera for
+# NO_FACE_END_SECONDS, or when ANOTHER enrolled driver takes the seat
+# (backend/core/identity_verifier.py). Then the camera waits for the next Start.
 # -------------------------------------------------
 
-FACE_START_SECONDS = 3
-NO_FACE_END_SECONDS = 10
+NO_FACE_END_SECONDS = 15
+NOTICE_SECONDS = 10      # how long a message stays on the waiting screen
 
 
 def parse_args():
@@ -39,9 +42,9 @@ def parse_args():
 
     parser.add_argument(
         "--driver",
-        help='Full name of the registered driver, e.g. --driver "Ali Ahmed". '
-             "Without it, the session is saved as 'unknown' unless "
-             "automatic recognition identifies the driver.",
+        help='For testing: start one session right away for this registered '
+             'driver, e.g. --driver "Ali Ahmed" (no Start button needed). '
+             "Normally sessions start with the Start button in My dashboard.",
     )
 
     parser.add_argument(
@@ -84,6 +87,7 @@ def main():
     # -------------------------------------------------
 
     cam = None
+    link = None
     face_mesh = None
     obj_det = None
     face_recognizer = None
@@ -121,7 +125,7 @@ def main():
 
         manual_mode = bool(args.driver)
 
-        if api_enabled and not manual_mode:
+        if api_enabled:
 
             try:
                 face_recognizer = FaceRecognizer(
@@ -138,20 +142,22 @@ def main():
                     f"{type(e).__name__}: {e}"
                 )
 
-        elif manual_mode:
-
-            print("[IDENTITY] Manual driver mode enabled.")
-
         else:
 
             print("[IDENTITY] API disabled. CSV-only mode.")
+
+        # The Start / End buttons of the dashboard reach the camera through this
+        link = CameraLink(api_cfg.get("url", "http://127.0.0.1:8000"), enabled=api_enabled)
+        link.start()
 
         # -------------------------------------------------
         # SESSION INITIALIZATION
         # A fresh set of components is created every time.
         # -------------------------------------------------
 
-        def start_session():
+        def start_session(driver_id=None, driver_name=None, by_login=False):
+            """by_login: the driver pressed Start in My dashboard (driver_id given).
+            Otherwise --driver NAME (testing) or no driver (CSV-only mode)."""
 
             print("\n[SESSION] Starting new monitoring session...")
 
@@ -161,38 +167,19 @@ def main():
                 enabled=api_enabled,
             )
 
-            driver_id = None
-            driver_name = None
             identity_status = "unknown"
 
-            # ---------------------------------------------
-            # MANUAL DRIVER IDENTIFICATION
-            # ---------------------------------------------
+            if by_login:
+                identity_status = "login"
+                print(f"[IDENTITY] Started by the driver's login: {driver_name}")
 
-            if manual_mode and api.enabled:
-
+            elif manual_mode and api.enabled:
                 driver_id, driver_name = api.find_driver(args.driver)
-
                 if driver_id:
                     identity_status = "manual"
-
-                    print(
-                        f"[IDENTITY] Manual driver selected: "
-                        f"{driver_name}"
-                    )
-
+                    print(f"[IDENTITY] Manual driver selected: {driver_name}")
                 else:
-                    print(
-                        "[IDENTITY] Manual driver was not found. "
-                        "Session will remain unknown."
-                    )
-
-            elif manual_mode:
-
-                print(
-                    "[IDENTITY] API disabled. "
-                    "Manual driver lookup unavailable."
-                )
+                    print("[IDENTITY] Manual driver was not found. Session will remain unknown.")
 
             # ---------------------------------------------
             # CREATE DATABASE SESSION, THEN THE CSV BACKUP
@@ -213,98 +200,32 @@ def main():
                 session_id=api.session_code if api.online else None,
             )
 
-            print(
-                f"[SESSION] Logging to CSV: {logger.path}"
-            )
+            print(f"[SESSION] Logging to CSV: {logger.path}")
+
+            link.active_session_id = api.session_id
 
             # ---------------------------------------------
-            # SESSION-SPECIFIC RECOGNITION STATE
+            # FACE CHECK: is the person in the seat the driver who pressed Start?
             # ---------------------------------------------
 
-            recognition_candidate_id = None
-            recognition_candidate_count = 0
+            verifier = None
 
-            last_recognition_time = 0.0
-            recognition_started_at = None
-            recognition_timed_out = False
-
-            identity_assigned = identity_status in (
-                "manual",
-                "recognized"
-            )
-
-            recognition_available = False
-
-            if (
-                not manual_mode
-                and api.enabled
-                and api.session_id is not None
-                and face_recognizer is not None
-            ):
-
-                print("[IDENTITY] Loading active driver embeddings...")
-
-                try:
-                    embedding_records = api.get_recognition_embeddings()
-
-                    if embedding_records:
-
-                        face_recognizer.load_database_embeddings(
-                            embedding_records
-                        )
-
-                        if face_recognizer.database_embeddings:
-
-                            recognition_available = True
-                            recognition_started_at = time.monotonic()
-
-                            print(
-                                "[IDENTITY] Automatic recognition enabled."
-                            )
-
-                        else:
-                            print(
-                                "[IDENTITY] No valid embeddings available. "
-                                "Session will remain unknown."
-                            )
-
-                    else:
-                        face_recognizer.load_database_embeddings([])
-
-                        print(
-                            "[IDENTITY] No active embeddings retrieved. "
-                            "Session will remain unknown."
-                        )
-
-                except Exception as e:
-
-                    face_recognizer.load_database_embeddings([])
-
-                    print(
-                        "[IDENTITY] Could not retrieve embeddings: "
-                        f"{type(e).__name__}: {e}"
-                    )
-
-            elif manual_mode:
-
-                print(
-                    "[IDENTITY] Automatic recognition skipped "
-                    "(manual mode)."
-                )
-
-            elif not api.enabled:
-
-                print(
-                    "[IDENTITY] API unavailable or disabled. "
-                    "Automatic recognition skipped."
-                )
-
-            elif face_recognizer is None:
-
-                print(
-                    "[IDENTITY] Recognition model unavailable. "
-                    "Session will remain unknown."
-                )
+            if by_login and api.online:
+                loaded = False
+                if face_recognizer is not None:
+                    try:
+                        records = api.get_recognition_embeddings()
+                        face_recognizer.load_database_embeddings(records or [])
+                        loaded = bool(face_recognizer.database_embeddings)
+                    except Exception as e:
+                        print(f"[VERIFY] Could not load the enrolled faces: {type(e).__name__}: {e}")
+                if loaded:
+                    verifier = IdentityVerifier(driver_id, started_at=time.monotonic())
+                    print("[VERIFY] Checking that the face matches the logged-in driver...")
+                else:
+                    print("[VERIFY] No enrolled faces / recognition unavailable: "
+                          "the session is marked 'not verified' for the admin.")
+                    link.report_verification(api.session_id, "not_verified")
 
             # ---------------------------------------------
             # FRESH MONITORING COMPONENTS
@@ -333,9 +254,7 @@ def main():
                 cooldown_seconds=alert_cfg["cooldown_seconds"],
             )
 
-            print(
-                f"[SESSION] Session {logger.session_id} is active."
-            )
+            print(f"[SESSION] Session {logger.session_id} is active.")
 
             return {
                 "logger": logger,
@@ -347,17 +266,12 @@ def main():
 
                 "driver_id": driver_id,
                 "driver_name": driver_name,
-
                 "identity_status": identity_status,
-                "identity_assigned": identity_assigned,
 
-                "recognition_candidate_id": recognition_candidate_id,
-                "recognition_candidate_count": recognition_candidate_count,
-                "recognition_started_at": recognition_started_at,
-                "last_recognition_time": last_recognition_time,
-                "recognition_timed_out": recognition_timed_out,
-                "recognition_available": recognition_available,
+                "verifier": verifier,
+                "last_check": 0.0,
             }
+
 
         # -------------------------------------------------
         # SESSION CLEANUP
@@ -370,8 +284,15 @@ def main():
 
             logger = active_session["logger"]
             api = active_session["api"]
+            verifier = active_session["verifier"]
 
             print(f"\n[SESSION] Ending session: {reason}")
+
+            # Never checked successfully: the admin reviews it
+            if verifier is not None and verifier.status == "pending":
+                link.report_verification(api.session_id, "not_verified")
+
+            link.active_session_id = None
 
             if auto_ended:
 
@@ -397,21 +318,21 @@ def main():
         # APPLICATION STATE
         # -------------------------------------------------
 
-        face_start_since = None
         missing_face_since = None
+        notice = None            # (text, until) shown on the waiting screen
 
         quit_application = False
 
         print("\n========================================")
         print(" DRIVER MONITORING SYSTEM")
         print("========================================")
-        print("[SYSTEM] Waiting for a driver...")
-        print(
-            f"[SYSTEM] Face must be visible for "
-            f"{FACE_START_SECONDS} seconds to start."
-        )
+        print("[SYSTEM] Waiting for a driver to log in and press Start.")
+        print(f"[SYSTEM] A session ends with End, or after {NO_FACE_END_SECONDS} s without a face.")
         print("[SYSTEM] Press 'q' to quit.")
         print("========================================\n")
+
+        if manual_mode:
+            session = start_session()
 
         # -------------------------------------------------
         # MAIN CAMERA LOOP
@@ -442,86 +363,32 @@ def main():
             current_time = time.monotonic()
 
             # =============================================
-            # STANDBY MODE
+            # WAITING FOR A DRIVER (no session, nothing recorded)
             # =============================================
 
             if session is None:
 
-                if points is not None:
+                cmd = link.next_command()
 
-                    if face_start_since is None:
+                if cmd is not None and cmd["action"] == "start":
+                    session = start_session(cmd["driver_id"], cmd["driver_name"], by_login=True)
+                    missing_face_since = None
+                    notice = None
+                    continue
 
-                        face_start_since = current_time
+                cv2.putText(frame, "WAITING FOR A DRIVER", (10, 40),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 200, 255), 2)
+                cv2.putText(frame, "Log in to the dashboard and press Start", (10, 75),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
 
-                        print(
-                            "[STANDBY] Face detected. "
-                            "Starting 3-second confirmation..."
-                        )
+                if notice is not None and current_time < notice[1]:
+                    cv2.putText(frame, notice[0], (10, 110),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
 
-                    visible_duration = (
-                        current_time - face_start_since
-                    )
-
-                    remaining = max(
-                        0,
-                        FACE_START_SECONDS - visible_duration
-                    )
-
-                    cv2.putText(
-                        frame,
-                        "FACE DETECTED",
-                        (10, 40),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.9,
-                        (0, 255, 0),
-                        2
-                    )
-
-                    cv2.putText(
-                        frame,
-                        f"Starting in: {remaining:.1f}s",
-                        (10, 80),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.8,
-                        (0, 255, 0),
-                        2
-                    )
-
-                    if visible_duration >= FACE_START_SECONDS:
-
-                        session = start_session()
-
-                        # The face that triggered startup is already
-                        # visible, so the missing-face timer is clear.
-                        missing_face_since = None
-
-                        # Reset the standby timer.
-                        face_start_since = None
-
-                else:
-
-                    # The face must remain continuously visible.
-                    face_start_since = None
-
-                    cv2.putText(
-                        frame,
-                        "WAITING FOR DRIVER...",
-                        (10, 40),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.9,
-                        (0, 200, 255),
-                        2
-                    )
-
-                cv2.putText(
-                    frame,
-                    "STANDBY MODE",
-                    (10, h - 20),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.65,
-                    (200, 200, 200),
-                    2
-                )
+                status_text = ("Dashboard connected" if link.connected
+                               else "Dashboard not reachable - start the API")
+                cv2.putText(frame, status_text, (10, h - 20), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
+                            (0, 255, 0) if link.connected else (0, 0, 255), 2)
 
                 cv2.imshow("Driver Monitoring System", frame)
 
@@ -545,41 +412,35 @@ def main():
             alert_mgr = session["alert_mgr"]
 
             # ---------------------------------------------
-            # END SESSION AFTER 10 SECONDS WITHOUT A FACE
+            # END: the driver pressed End in My dashboard
+            # ---------------------------------------------
+
+            cmd = link.next_command()
+
+            if (cmd is not None and cmd["action"] == "stop"
+                    and str(cmd["session_id"]) == str(api.session_id)):
+                stop_session(session, "manual_stop")
+                session = None
+                notice = ("Session ended with the End button.", current_time + NOTICE_SECONDS)
+                continue
+
+            # ---------------------------------------------
+            # END AFTER 15 SECONDS WITHOUT A FACE (the driver left)
             # ---------------------------------------------
 
             if points is None:
 
                 if missing_face_since is None:
-
                     missing_face_since = current_time
+                    print(f"[SESSION] Face missing. Ending in {NO_FACE_END_SECONDS} s if nobody returns...")
 
-                    print(
-                        "[SESSION] Face missing. "
-                        "Starting 10-second end timer..."
-                    )
-
-                missing_duration = (
-                    current_time - missing_face_since
-                )
-
-                if missing_duration >= NO_FACE_END_SECONDS:
-
-                    print(
-                        "[SESSION] Face missing for 10 seconds. "
-                        "Ending session and returning to standby."
-                    )
-
-                    stop_session(
-                        session,
-                        "face_missing_timeout",
-                        auto_ended=True
-                    )
-
+                if current_time - missing_face_since >= NO_FACE_END_SECONDS:
+                    print(f"[SESSION] No face for {NO_FACE_END_SECONDS} seconds: ending the session.")
+                    stop_session(session, "face_missing_timeout", auto_ended=True)
                     session = None
                     missing_face_since = None
-                    face_start_since = None
-
+                    notice = (f"Session ended: nobody in the seat for {NO_FACE_END_SECONDS} s.",
+                              current_time + NOTICE_SECONDS)
                     continue
 
             else:
@@ -587,123 +448,43 @@ def main():
                 missing_face_since = None
 
             # ---------------------------------------------
-            # AUTOMATIC DRIVER RECOGNITION
+            # FACE CHECK: the logged-in driver, someone else, or nobody known?
             # ---------------------------------------------
 
-            if (
-                face_recognizer is not None
-                and session["recognition_available"]
-                and not session["identity_assigned"]
-                and not session["recognition_timed_out"]
-            ):
+            verifier = session["verifier"]
 
-                current_time = time.monotonic()
+            if verifier is not None:
 
-                recognition_started_at = (
-                    session["recognition_started_at"]
-                )
+                event = verifier.timed_out(current_time)
 
-                if (
-                    recognition_started_at is not None
-                    and current_time - recognition_started_at
-                    >= RECOGNITION_TIMEOUT_SECONDS
-                ):
+                if (event is None and points is not None
+                        and current_time - session["last_check"] >= verifier.check_interval):
 
-                    session["recognition_timed_out"] = True
-
-                    session["recognition_candidate_id"] = None
-                    session["recognition_candidate_count"] = 0
-
-                    print(
-                        "[IDENTITY] Recognition timed out after "
-                        f"{RECOGNITION_TIMEOUT_SECONDS} seconds. "
-                        "Session will remain unknown."
-                    )
-
-                elif (
-                    points is not None
-                    and current_time - session["last_recognition_time"]
-                    >= RECOGNITION_INTERVAL
-                ):
-
-                    session["last_recognition_time"] = current_time
+                    session["last_check"] = current_time
 
                     try:
-
                         result = face_recognizer.recognize(frame)
-
-                        if result["recognized"]:
-
-                            current_driver_id = result["driver_id"]
-                            recognition_score = result["score"]
-
-                            if (
-                                current_driver_id
-                                == session["recognition_candidate_id"]
-                            ):
-
-                                session["recognition_candidate_count"] += 1
-
-                            else:
-
-                                session["recognition_candidate_id"] = (
-                                    current_driver_id
-                                )
-
-                                session["recognition_candidate_count"] = 1
-
-                            print(
-                                f"[IDENTITY] Candidate match: "
-                                f"{session['recognition_candidate_count']}/"
-                                f"{REQUIRED_CONSECUTIVE_MATCHES}, "
-                                f"score: {recognition_score:.4f}"
-                            )
-
-                            if (
-                                session["recognition_candidate_count"]
-                                >= REQUIRED_CONSECUTIVE_MATCHES
-                            ):
-
-                                print(
-                                    "[IDENTITY] Stable match confirmed. "
-                                    "Updating session..."
-                                )
-
-                                success = api.update_identity(
-                                    current_driver_id,
-                                    recognition_score
-                                )
-
-                                if success:
-
-                                    session["identity_assigned"] = True
-
-                                    print(
-                                        "[IDENTITY] Driver successfully "
-                                        f"assigned: {current_driver_id}"
-                                    )
-
-                                else:
-
-                                    print(
-                                        "[IDENTITY] API identity update "
-                                        "failed. Will retry recognition."
-                                    )
-
-                        else:
-
-                            session["recognition_candidate_id"] = None
-                            session["recognition_candidate_count"] = 0
-
+                        matched = result["driver_id"] if result["recognized"] else None
+                        event = verifier.update(matched, current_time, result.get("score"))
                     except Exception as e:
+                        print(f"[VERIFY] Recognition error: {type(e).__name__}: {e}")
 
-                        print(
-                            "[IDENTITY] Recognition error: "
-                            f"{type(e).__name__}: {e}"
-                        )
+                if event in ("verified", "mismatch", "not_verified"):
+                    print({"verified": "[VERIFY] Face matches the logged-in driver.",
+                           "mismatch": "[VERIFY] The face is ANOTHER enrolled driver: "
+                                       "session flagged for the admin.",
+                           "not_verified": "[VERIFY] No enrolled driver matched: "
+                                           "session flagged for the admin."}[event])
+                    link.report_verification(api.session_id, event,
+                                             verifier.observed_driver_id, verifier.best_score)
 
-                        # Disable recognition for this session only.
-                        session["recognition_available"] = False
+                elif event == "driver_changed":
+                    print("[VERIFY] Another enrolled driver took the seat: ending the session.")
+                    stop_session(session, "driver_changed")
+                    session = None
+                    notice = ("Different driver detected - log in and press Start.",
+                              current_time + NOTICE_SECONDS)
+                    continue
 
             # ---------------------------------------------
             # FRAME DETECTION VALUES
@@ -863,39 +644,26 @@ def main():
             # IDENTITY STATUS ON HUD
             # ---------------------------------------------
 
-            if api.identity_status == "manual":
+            name = session["driver_name"] or "Unknown"
+            verifier = session["verifier"]
+            identity_color = (255, 255, 255)
 
-                identity_text = (
-                    f"Driver: {session['driver_name'] or 'Manual'}"
-                )
-
-            elif api.identity_status == "recognized":
-
-                identity_text = (
-                    f"Driver: {str(api.driver_id)[:8]}"
-                )
-
-            elif session["recognition_timed_out"]:
-
-                identity_text = (
-                    "Driver: Unknown (Recognition timed out)"
-                )
-
-            elif session["recognition_candidate_count"] > 0:
-
-                identity_text = (
-                    f"Identifying: "
-                    f"{session['recognition_candidate_count']}/"
-                    f"{REQUIRED_CONSECUTIVE_MATCHES}"
-                )
-
-            elif session["recognition_available"]:
-
-                identity_text = "Driver: Unknown"
-
+            if session["identity_status"] != "login":
+                identity_text = f"Driver: {name} ({session['identity_status']})"
+            elif verifier is None:
+                identity_text = f"Driver: {name} - face not checked (admin will review)"
+                identity_color = (0, 165, 255)
+            elif verifier.status == "verified":
+                identity_text = f"Driver: {name} - face verified"
+                identity_color = (0, 255, 0)
+            elif verifier.status == "pending":
+                identity_text = f"Driver: {name} - checking face..."
+            elif verifier.status == "mismatch":
+                identity_text = f"Driver: {name} - FACE IS ANOTHER DRIVER (flagged)"
+                identity_color = (0, 0, 255)
             else:
-
-                identity_text = "Driver: Recognition unavailable"
+                identity_text = f"Driver: {name} - face not recognized (flagged)"
+                identity_color = (0, 165, 255)
 
             cv2.putText(
                 frame,
@@ -903,7 +671,7 @@ def main():
                 (10, 140),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.6,
-                (255, 255, 255),
+                identity_color,
                 2,
             )
 
@@ -991,6 +759,9 @@ def main():
         # ---------------------------------------------
         # CLOSE APPLICATION-LEVEL COMPONENTS
         # ---------------------------------------------
+
+        if link is not None:
+            link.close()
 
         if face_mesh is not None:
             face_mesh.close()

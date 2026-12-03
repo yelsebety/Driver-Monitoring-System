@@ -147,6 +147,8 @@ def start_session(
             identity_status=data.identity_status,
             recognition_score=data.recognition_score,
             status="running",
+            # a driver pressed Start: the camera still checks the face
+            verification_status="pending" if data.identity_status == "login" else None,
         )
 
         if data.started_at is not None:
@@ -545,7 +547,7 @@ def build_driver_statistics(db: Session, driver: Driver) -> DriverStatistics:
         summary.behavior_counts = entry["counts"]
         summary.event_count = sum(entry["counts"].values())
         summary.alert_count = entry["alerts"]
-        summary.score = session_score(entry["counts"], s.status)
+        summary.score = session_score(entry["counts"], s.status, s.verification_status)
 
         summaries.append(summary)
 

@@ -48,10 +48,10 @@ def client():
     with engine.begin() as conn:
         conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
         conn.execute(text(f"CREATE TABLE IF NOT EXISTS {MARKER} (created_at timestamptz DEFAULT now())"))
+    # Fresh tables every run, so they always match models.py (safe: this database
+    # carries the marker table, so it is the test database)
+    Base.metadata.drop_all(engine)
     Base.metadata.create_all(engine)
-    names = ", ".join(t.name for t in Base.metadata.sorted_tables)
-    with engine.begin() as conn:
-        conn.execute(text(f"TRUNCATE {names} RESTART IDENTITY CASCADE"))
 
     with SessionLocal() as db:
         for name, email, role in [("Test Admin", "admin@test.example", "admin"),
@@ -320,3 +320,159 @@ def test_codes_taken_by_the_csv_import_are_skipped(client):
     assert start_unknown(client, imported).json()["session_code"] == imported
     assert start_unknown(client, imported).status_code == 409
     assert start_unknown(client).json()["session_code"] == f"S{last + 2:02d}"
+
+# ---------------------------------------------------------------- Start / End buttons
+
+from backend.app.routers import camera_control                    # noqa: E402
+
+
+@pytest.fixture
+def cam(client):
+    """A fresh camera state; cam.poll() = the camera program asking for a command."""
+    camera_control.reset_camera_state()
+
+    class Cam:
+        active = None
+
+        def poll(self):
+            params = {"active_session_id": self.active} if self.active else {}
+            r = client.get("/camera/command", headers=CAMERA, params=params)
+            assert r.status_code == 200, r.text
+            return r.json()
+
+        def start(self, cmd):
+            r = client.post("/sessions/start", headers=CAMERA,
+                            json={"identity_status": "login", "driver_id": cmd["driver_id"]})
+            assert r.status_code == 201, r.text
+            self.active = r.json()["session_id"]
+            return r.json()
+
+        def events(self, n_normal=40, n_drowsy=0):
+            start = datetime.now(timezone.utc) - timedelta(minutes=5)
+            beh = ["Drowsy"] * n_drowsy + ["Normal"] * n_normal
+            client.post(f"/sessions/{self.active}/events", headers=CAMERA, json={"events": [
+                {"timestamp": (start + timedelta(seconds=i)).isoformat(), "behavior": b}
+                for i, b in enumerate(beh)]})
+
+        def stop(self, reason="manual_stop"):
+            r = client.post(f"/sessions/{self.active}/stop", headers=CAMERA,
+                            json={"termination_reason": reason})
+            assert r.status_code == 200, r.text
+            self.active = None
+            return r.json()
+
+    yield Cam()
+    camera_control.reset_camera_state()
+
+
+@pytest.fixture(scope="module")
+def drivers_with_logins(client, admin):
+    out = {}
+    for key in ("d1", "d2"):
+        d = new_driver(client, admin, f"Start Test {key}")
+        email = f"{key}.{uuid.uuid4().hex[:6]}@start.example"
+        r = client.post("/users", headers=admin, json={"email": email, "password": "driver-pass-1",
+                                                        "role": "driver", "driver_id": d["driver_id"]})
+        assert r.status_code == 201, r.text
+        out[key] = d
+        out[key + "_login"] = login(client, email, "driver-pass-1")
+    return out
+
+
+def test_start_needs_the_camera_program(client, cam, drivers_with_logins):
+    me = drivers_with_logins["d1_login"]
+    state = client.get("/me/session", headers=me).json()
+    assert state["camera_online"] is False and state["state"] == "idle"
+    assert client.post("/me/session/start", headers=me).status_code == 409
+
+
+def test_start_and_end_buttons_drive_the_camera(client, cam, admin, drivers_with_logins):
+    d1, me = drivers_with_logins["d1"], drivers_with_logins["d1_login"]
+    other = drivers_with_logins["d2_login"]
+    assert cam.poll()["action"] == "none"                       # camera online, nothing to do
+    assert client.get("/me/session", headers=me).json()["state"] == "idle"
+
+    r = client.post("/me/session/start", headers=me)
+    assert r.status_code == 202 and r.json()["state"] == "starting"
+    assert client.post("/me/session/start", headers=other).status_code == 409   # camera busy
+
+    cmd = cam.poll()
+    assert cmd["action"] == "start" and cmd["driver_id"] == d1["driver_id"]
+    s = cam.start(cmd)
+    assert s["identity_status"] == "login" and s["verification_status"] == "pending"
+    cam.poll()                                                  # reports its active session
+    state = client.get("/me/session", headers=me).json()
+    assert state["state"] == "running" and state["session"]["session_code"] == s["session_code"]
+    assert client.get("/camera/status", headers=admin).json()["active_session_id"] == s["session_id"]
+
+    r = client.patch(f"/sessions/{s['session_id']}/verification", headers=CAMERA,
+                     json={"verification_status": "verified", "recognition_score": 0.8})
+    assert r.json()["verification_status"] == "verified"
+    cam.events(n_normal=40)
+
+    assert client.post("/me/session/stop", headers=me).json()["state"] == "stopping"
+    cmd = cam.poll()
+    assert cmd["action"] == "stop" and cmd["session_id"] == s["session_id"]
+    cam.stop()
+    cam.poll()
+    assert client.get("/me/session", headers=me).json()["state"] == "idle"
+
+    stats = client.get("/me/statistics", headers=me).json()
+    done = next(x for x in stats["sessions"] if x["session_id"] == s["session_id"])
+    assert done["verification_status"] == "verified" and done["score"] == 100.0
+
+
+def test_a_mismatch_is_not_scored_until_an_admin_reviews_it(client, cam, admin, drivers_with_logins):
+    d1, d2, me = drivers_with_logins["d1"], drivers_with_logins["d2"], drivers_with_logins["d1_login"]
+    cam.poll()
+    client.post("/me/session/start", headers=me)
+    s = cam.start(cam.poll())
+    r = client.patch(f"/sessions/{s['session_id']}/verification", headers=CAMERA,
+                     json={"verification_status": "mismatch", "observed_driver_id": d2["driver_id"],
+                           "recognition_score": 0.7})
+    assert r.status_code == 200 and r.json()["observed_driver_id"] == d2["driver_id"]
+    cam.events(n_normal=40)
+    cam.stop()
+
+    stats = client.get("/me/statistics", headers=me).json()
+    flagged = next(x for x in stats["sessions"] if x["session_id"] == s["session_id"])
+    assert flagged["score"] is None                              # not counted
+
+    review = client.get("/sessions/review", headers=admin).json()
+    item = next(x for x in review if x["session_id"] == s["session_id"])
+    assert item["driver_name"] == "Start Test d1" and item["observed_driver_name"] == "Start Test d2"
+
+    r = client.patch(f"/sessions/{s['session_id']}/review", headers=admin, json={"driver_id": d2["driver_id"]})
+    assert r.status_code == 200 and r.json()["verification_status"] == "reviewed"
+    d2_stats = client.get(f"/drivers/{d2['driver_id']}/statistics", headers=admin).json()
+    moved = next(x for x in d2_stats["sessions"] if x["session_id"] == s["session_id"])
+    assert moved["score"] == 100.0                               # now it counts, for driver 2
+    assert all(x["session_id"] != s["session_id"]
+               for x in client.get("/sessions/review", headers=admin).json())
+
+
+def test_driver_changed_is_a_valid_end_reason(client, cam, drivers_with_logins):
+    cam.poll()
+    client.post("/me/session/start", headers=drivers_with_logins["d1_login"])
+    cam.start(cam.poll())
+    assert cam.stop("driver_changed")["termination_reason"] == "driver_changed"
+
+
+def test_end_still_works_if_the_camera_program_died(client, cam, drivers_with_logins):
+    me = drivers_with_logins["d1_login"]
+    cam.poll()
+    client.post("/me/session/start", headers=me)
+    s = cam.start(cam.poll())
+    camera_control.reset_camera_state()                          # camera gone
+    state = client.post("/me/session/stop", headers=me).json()
+    assert state["state"] == "idle"
+    closed = client.get(f"/me/statistics", headers=me).json()["sessions"]
+    closed = next(x for x in closed if x["session_id"] == s["session_id"])
+    assert closed["status"] == "interrupted" and closed["verification_status"] == "not_verified"
+
+
+def test_only_the_right_roles_use_the_buttons(client, cam, admin, observer):
+    assert client.post("/me/session/start", headers=admin).status_code == 403
+    assert client.get("/camera/command").status_code == 401
+    assert client.get("/camera/command", headers=admin).status_code == 401
+    assert client.get("/sessions/review", headers=observer).status_code == 403

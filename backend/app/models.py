@@ -65,7 +65,8 @@ class Driver(Base):
     )
 
     sessions: Mapped[list["MonitoringSession"]] = relationship(
-        back_populates="driver"
+        back_populates="driver",
+        foreign_keys="MonitoringSession.driver_id"
     )
 
     def __repr__(self):
@@ -177,12 +178,27 @@ class MonitoringSession(Base):
     # How similar the face was to the enrolled driver (SFace cosine score)
     recognition_score: Mapped[float | None] = mapped_column(Float)
 
+    # Sessions a driver started from "My dashboard" (identity_status 'login'):
+    # does the face match the logged-in driver?
+    #   pending      still checking
+    #   verified     the face is the logged-in driver
+    #   mismatch     the face is ANOTHER enrolled driver (observed_driver_id)
+    #   not_verified no enrolled driver matched (stranger, no photos, bad light)
+    #   reviewed     an admin checked it and decided who drove
+    # Only mismatch / not_verified sessions are left out of scores, until reviewed.
+    verification_status: Mapped[str | None] = mapped_column(String(20))
+
+    observed_driver_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("drivers.driver_id", ondelete="SET NULL"),
+    )
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
 
     driver: Mapped["Driver | None"] = relationship(
-        back_populates="sessions"
+        back_populates="sessions", foreign_keys=[driver_id]
     )
 
     events: Mapped[list["BehaviorEvent"]] = relationship(
@@ -204,14 +220,19 @@ class MonitoringSession(Base):
             name="valid_session_times",
         ),
         CheckConstraint(
-            "identity_status IN ('recognized', 'unknown', 'manual')",
+            "identity_status IN ('recognized', 'unknown', 'manual', 'login')",
             name="valid_identity_status",
         ),
         CheckConstraint(
             "termination_reason IS NULL OR termination_reason IN "
             "('manual_stop', 'face_missing_timeout', 'camera_failure', "
-            "'system_interruption', 'other')",
+            "'system_interruption', 'driver_changed', 'other')",
             name="valid_termination_reason",
+        ),
+        CheckConstraint(
+            "verification_status IS NULL OR verification_status IN "
+            "('pending', 'verified', 'mismatch', 'not_verified', 'reviewed')",
+            name="valid_verification_status",
         ),
         CheckConstraint(
             "recognition_score IS NULL OR recognition_score BETWEEN -1 AND 1",

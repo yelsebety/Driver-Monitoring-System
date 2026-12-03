@@ -459,7 +459,7 @@ def main():
         if args.no_camera:
             print("  Camera:    Disabled (--no-camera)")
         else:
-            print("  Camera:    Running")
+            print("  Camera:    Waiting - a driver logs in and presses Start")
 
         print("\nPress Ctrl+C to stop the launched services.")
 

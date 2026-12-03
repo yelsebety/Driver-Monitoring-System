@@ -8,6 +8,8 @@
 #     remove their face samples (only dates are shown, never face data)
 #   - list of "unknown driver" sessions, and assign one to a driver by hand
 #     (the session's identity becomes "manual"; Admin only)
+#   - sessions to review: a driver pressed Start but the face in the seat was
+#     another driver or nobody known; the admin decides who drove
 #   - login accounts: create a driver's login from the driver's panel (email +
 #     starting password), add admins / observers, set a new password,
 #     deactivate or re-activate a login
@@ -55,6 +57,12 @@ admin_ui <- function(id) {
       column(4, br(), actionButton(ns("assign"), "Assign session to driver",
                                    class = "btn-primary"))
     ),
+    hr(),
+    h4("Sessions to review"),
+    helpText("A driver pressed Start, but the camera saw another enrolled driver, or nobody it knows.",
+             "These sessions do not count in any score until you decide who drove."),
+    DTOutput(ns("review_table")),
+    uiOutput(ns("review_actions")),
     hr(),
     h4("Login accounts"),
     helpText("Who can log in to this dashboard. Admins see everything, observers see",
@@ -344,6 +352,74 @@ admin_server <- function(id) {
         bump()
       }, error = notify_error)
     })
+
+    # ---------- sessions to review ----------
+    review_changed <- reactiveVal(0)
+
+    to_review <- reactive({
+      input$refresh
+      review_changed()
+      req(api_up())
+      tryCatch(api_sessions_to_review(), error = function(e) NULL)
+    })
+
+    output$review_table <- renderDT({
+      r <- to_review()
+      validate(need(!is.null(r) && nrow(r) > 0, "Nothing to review."))
+      problem <- c(mismatch = "Face is another driver", not_verified = "Face not recognized",
+                   pending = "Face never checked")
+      shown <- data.frame(
+        Session = r$session_code,
+        Start = format(r$started_at, "%Y-%m-%d %H:%M"),
+        `Logged in as` = r$driver_name,
+        Problem = unname(problem[r$verification_status]),
+        `Face matched` = ifelse(is.na(r$observed_driver_name), "-", r$observed_driver_name),
+        `End reason` = ifelse(is.na(r$termination_reason), "", r$termination_reason),
+        check.names = FALSE
+      )
+      datatable(shown, rownames = FALSE, selection = "single",
+                options = list(dom = "tp", pageLength = 10))
+    })
+
+    chosen_review <- reactive({
+      r <- to_review()
+      row <- input$review_table_rows_selected
+      if (is.null(r) || is.null(row) || row > nrow(r)) return(NULL)
+      r[row, , drop = FALSE]
+    })
+
+    output$review_actions <- renderUI({
+      x <- chosen_review()
+      if (is.null(x)) return(helpText("Click a session to decide who drove."))
+      d <- drivers()
+      active <- if (is.null(d)) NULL else d[d$is_active, , drop = FALSE]
+      choices <- if (is.null(active)) character() else setNames(active$driver_id, active$full_name)
+      div(class = "card",
+        strong(paste("Session", x$session_code, "- who drove?")),
+        br(), br(),
+        actionButton(ns("review_keep"), paste("Keep for", x$driver_name), class = "btn-primary"),
+        if (!is.na(x$observed_driver_name))
+          actionButton(ns("review_move"), paste("Move to", x$observed_driver_name), class = "btn-warning"),
+        br(), br(),
+        fluidRow(
+          column(5, selectInput(ns("review_other"), "Or another driver", choices = choices)),
+          column(4, br(), actionButton(ns("review_other_btn"), "Give to this driver"))
+        )
+      )
+    })
+
+    decide <- function(driver_id) {
+      x <- chosen_review(); req(x)
+      tryCatch({
+        res <- api_review_session(x$session_id, driver_id)
+        showNotification(paste0("Session ", res$session_code, " now counts for ", res$driver_name, "."),
+                         type = "message")
+        review_changed(review_changed() + 1)
+      }, error = notify_error)
+    }
+    observeEvent(input$review_keep, decide(chosen_review()$driver_id))
+    observeEvent(input$review_move, decide(chosen_review()$observed_driver_id))
+    observeEvent(input$review_other_btn, decide(input$review_other))
 
     # ---------- login accounts ----------
     users_changed <- reactiveVal(0)          # bumps after every account change

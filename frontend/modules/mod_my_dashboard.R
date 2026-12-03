@@ -8,6 +8,10 @@
 # The charts and tables are the same as the staff's Driver Dashboard
 # (dashboard_body_ui / dashboard_body_server in mod_drivers.R).
 #
+# At the top: the Start / End buttons. Start asks the camera program to begin a
+# session for this driver; the camera then checks the face (verified, or flagged
+# for the admin). End stops it. The card checks the state every 2 seconds.
+#
 # Needs: frontend/R/api.R, mod_drivers.R, and from app.R: stat_card(),
 # BEHAVIORS, BEHAVIOR_COLORS. uvicorn must be running.
 
@@ -15,6 +19,7 @@ my_dashboard_ui <- function(id) {
   ns <- NS(id)
   tabPanel("My dashboard", value = "my_dashboard",
     br(),
+    uiOutput(ns("session_card")),
     uiOutput(ns("profile")),
     fluidRow(
       column(5, dateRangeInput(ns("dates"), "My sessions between",
@@ -36,6 +41,78 @@ my_dashboard_server <- function(id) {
       api_up(api_is_up())
     })
 
+    # ---------- Start / End ----------
+    # session_state only changes when the state really changes, so the card
+    # (and the rest of the page) is not redrawn every 2 seconds
+    session_state <- reactiveVal(NULL)
+    data_version <- reactiveVal(0)       # +1 when a session ends -> reload my data
+
+    refresh_session <- function() {
+      new <- tryCatch(api_my_session(), error = function(e) NULL)
+      old <- isolate(session_state())
+      if (!identical(new, old)) {
+        was_on <- !is.null(old) && old$state %in% c("running", "stopping")
+        is_on <- !is.null(new) && new$state %in% c("running", "stopping")
+        if (was_on && !is_on) data_version(isolate(data_version()) + 1)
+        session_state(new)
+      }
+    }
+    observe({
+      invalidateLater(2000)
+      refresh_session()
+    })
+
+    output$session_card <- renderUI({
+      st <- session_state()
+      if (is.null(st)) return(NULL)
+      running <- st$state %in% c("running", "stopping")
+      check <- if (running && !is.null(st$session$verification_status)) {
+        switch(st$session$verification_status,
+          pending = span(style = "color:#555", "Checking your face..."),
+          verified = span(style = "color:#2e7d32; font-weight:bold", "Face verified"),
+          mismatch = span(style = "color:#c62828; font-weight:bold",
+                          "The face in the seat is another driver: an admin will review this session."),
+          not_verified = span(style = "color:#ef6c00; font-weight:bold",
+                              "Your face was not recognized: an admin will review this session."),
+          NULL)
+      }
+      button <- if (running) {
+        actionButton(session$ns("end"), "End session", class = "btn-danger btn-lg",
+                     disabled = if (st$state == "stopping") NA else NULL)
+      } else if (st$state == "starting") {
+        actionButton(session$ns("end"), "Cancel", class = "btn-default btn-lg")
+      } else {
+        actionButton(session$ns("start"), "Start session", class = "btn-success btn-lg",
+                     disabled = if (!st$camera_online || st$camera_busy) NA else NULL)
+      }
+      div(class = "card", style = paste0("border-left:6px solid ",
+                                         if (running) "#2e7d32" else "#90a4ae"),
+        fluidRow(
+          column(8,
+            div(class = "card-title", "Driving session"),
+            div(style = "font-size:18px; margin:4px 0", st$message),
+            check,
+            if (!running) div(style = "color:#999; font-size:12px",
+              "Press Start when you are in the driver's seat. The session also ends by itself",
+              "if nobody is in front of the camera for 15 seconds, or if another driver takes the seat.")
+          ),
+          column(4, style = "text-align:right; padding-top:10px", button)
+        )
+      )
+    })
+
+    observeEvent(input$start, {
+      tryCatch(api_start_my_session(), error = function(e)
+        showNotification(conditionMessage(e), type = "error"))
+      refresh_session()
+    })
+    observeEvent(input$end, {
+      tryCatch(api_stop_my_session(), error = function(e)
+        showNotification(conditionMessage(e), type = "error"))
+      refresh_session()
+    })
+
+    # ---------- my data ----------
     me <- reactive({
       input$reload
       req(api_up())
@@ -44,6 +121,7 @@ my_dashboard_server <- function(id) {
 
     stats <- reactive({
       input$reload
+      data_version()
       req(api_up())
       tryCatch(api_my_statistics(), error = function(e) {
         showNotification(conditionMessage(e), type = "error")
@@ -53,6 +131,7 @@ my_dashboard_server <- function(id) {
 
     rank <- reactive({
       input$reload
+      data_version()
       req(api_up())
       tryCatch(api_my_rank(), error = function(e) NULL)
     })

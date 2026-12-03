@@ -13,6 +13,7 @@ from sqlalchemy import text
 from backend.app.database import engine
 from backend.app.routers import (
     auth,
+    camera_control,
     dashboard,
     drivers,
     face_embeddings,
@@ -37,6 +38,7 @@ app = FastAPI(
 
 app.include_router(auth.router)
 app.include_router(drivers.router)
+app.include_router(camera_control.router)   # before sessions: /sessions/review is not a session id
 app.include_router(sessions.router)
 app.include_router(face_embeddings.router)
 app.include_router(dashboard.router)

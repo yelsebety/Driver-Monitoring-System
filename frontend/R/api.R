@@ -182,6 +182,7 @@ api_statistics_at <- function(path) {
       event_count = as.integer(s$event_count),
       alert_count = as.integer(s$alert_count),
       score = if (is.null(s$score)) NA_real_ else as.numeric(s$score),   # 0-100, NA = not scored
+      verification_status = if (is.null(s$verification_status)) NA_character_ else s$verification_status,
       t(counts),
       check.names = FALSE,
       stringsAsFactors = FALSE
@@ -459,4 +460,46 @@ api_script_login <- function() {
     FALSE
   })
   invisible(ok)
+}
+
+# ---------------------------------------------------------------------------
+# Start / End buttons (driver) and the review of unverified sessions (admin)
+# ---------------------------------------------------------------------------
+
+# A driver: my Start / End card: list(camera_online, camera_busy, state, session, message)
+api_my_session <- function() {
+  api_get("me/session", timeout_seconds = 5)
+}
+
+# A driver: ask the camera to start / end my session
+api_start_my_session <- function() api_send("POST", "me/session/start", list())
+api_stop_my_session <- function() api_send("POST", "me/session/stop", list())
+
+# Staff: is the camera program connected?
+api_camera_status <- function() api_get("camera/status", timeout_seconds = 5)
+
+# Admin: finished sessions where the face was another driver or nobody known
+api_sessions_to_review <- function() {
+  res <- api_get("sessions/review")
+  if (length(res) == 0) return(NULL)
+  res <- as.data.frame(res, stringsAsFactors = FALSE)
+  for (col in c("driver_name", "observed_driver_name", "observed_driver_id", "termination_reason")) {
+    if (is.null(res[[col]])) res[[col]] <- NA_character_
+  }
+  res$started_at <- parse_api_time(res$started_at)
+  res
+}
+
+# Admin: decide who drove a reviewed session (the session then counts for that driver)
+api_review_session <- function(session_id, driver_id) {
+  api_send("PATCH", paste0("sessions/", session_id, "/review"), list(driver_id = driver_id))
+}
+
+# Text for a session's face check, for tables
+verification_label <- function(x) {
+  labels <- c(pending = "Checking", verified = "Verified", mismatch = "Under review",
+              not_verified = "Under review", reviewed = "Reviewed")
+  out <- unname(labels[x])
+  out[is.na(out)] <- ""
+  out
 }
