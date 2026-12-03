@@ -1,5 +1,5 @@
-
 import argparse
+import os
 import shutil
 import socket
 import subprocess
@@ -13,13 +13,15 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 
-# Always use the project's virtual environment.
-if sys.platform == "win32":
-    VENV_PYTHON = ROOT / "venv" / "Scripts" / "python.exe"
-else:
-    VENV_PYTHON = ROOT / "venv" / "bin" / "python"
+# Use the Python that runs this launcher, so whatever virtual environment is
+# active (venv, driverenv, ...) is used for FastAPI and the camera as well.
+# If none is active but the project has a "venv" folder, use that one.
+PYTHON = sys.executable
+_PROJECT_VENV = ROOT / "venv" / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+if sys.prefix == sys.base_prefix and _PROJECT_VENV.is_file():
+    PYTHON = str(_PROJECT_VENV)
 
-PYTHON = str(VENV_PYTHON)
+RSCRIPT = None      # found by find_rscript()
 
 API_URL = "http://127.0.0.1:8000"
 DASHBOARD_URL = "http://127.0.0.1:3838"
@@ -44,11 +46,10 @@ def check_file(path, description):
 def check_python_environment():
     print_step("Checking Python environment...")
 
-    if not VENV_PYTHON.is_file():
-        raise RuntimeError(
-            "Virtual environment not found. Expected:\n"
-            f"  {VENV_PYTHON}"
-        )
+    if sys.prefix == sys.base_prefix and PYTHON == sys.executable:
+        print("  [WARNING] No virtual environment is active. "
+              "Activate it first if the packages are installed there.")
+    print(f"  Python: {PYTHON}")
 
     script = """
 import cv2
@@ -177,18 +178,54 @@ print(config["object_detector"]["model"])
         )
 
 
-def check_r_environment():
+def find_rscript(given=None):
+    """Rscript.exe: --rscript, the RSCRIPT variable, PATH, the Windows registry
+    (where the R installer records itself), then the usual install folders."""
+    candidates = [given, os.environ.get("RSCRIPT"), shutil.which("Rscript")]
+
+    if sys.platform == "win32":
+        try:
+            import winreg
+            for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+                for key in (r"SOFTWARE\R-core\R64", r"SOFTWARE\R-core\R"):
+                    try:
+                        with winreg.OpenKey(hive, key) as k:
+                            home = winreg.QueryValueEx(k, "InstallPath")[0]
+                            candidates.append(str(Path(home) / "bin" / "Rscript.exe"))
+                    except OSError:
+                        pass
+        except ImportError:
+            pass
+        folders = [Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "R",
+                   Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "R",
+                   Path(r"C:\R"), Path(r"D:\R"), Path(r"D:\Program Files\R")]
+        for folder in folders:
+            if folder.is_dir():
+                candidates += [str(p) for p in sorted(folder.glob("R-*/bin/Rscript.exe"), reverse=True)]
+
+    for c in candidates:
+        if c and Path(c).is_file():
+            return str(c)
+    return None
+
+
+def check_r_environment(given=None):
+    global RSCRIPT
     print_step("Checking R and dashboard packages...")
 
-    rscript = shutil.which("Rscript")
+    rscript = find_rscript(given)
 
     if not rscript:
         raise RuntimeError(
-            "Rscript was not found. Install R and add Rscript to PATH."
+            "Rscript was not found.\n"
+            "Open R (the R GUI), type  R.home(\"bin\")  and press Enter.\n"
+            "Then start again with the folder it shows, for example:\n"
+            '  python start_system.py --rscript "C:\\...\\R-4.4.1\\bin\\Rscript.exe"'
         )
+    RSCRIPT = rscript
 
     expression = (
-    "packages <- c('shiny','dplyr','ggplot2','DT','httr2','jsonlite','websocket'); "
+    "packages <- c('shiny','dplyr','ggplot2','DT','httr2','curl','jsonlite'); "
     "missing <- packages[!vapply(packages, requireNamespace, logical(1), quietly=TRUE)]; "
     "if (length(missing) > 0) { "
     "cat('Missing R packages:', paste(missing, collapse=', ')); "
@@ -210,7 +247,7 @@ def check_r_environment():
             f"{result.stdout}\n{result.stderr}\n"
             "Install them in R using:\n"
             'install.packages(c("shiny", "dplyr", "ggplot2", '
-            '"DT", "httr2", "jsonlite", "websocket"))'
+            '"DT", "httr2", "curl", "jsonlite"))'
         )
 
     print(f"  [OK] Rscript: {rscript}")
@@ -304,7 +341,7 @@ def start_dashboard():
             "Close the existing dashboard before launching another one."
         )
 
-    rscript = shutil.which("Rscript")
+    rscript = RSCRIPT
 
     expression = (
         "shiny::runApp("
@@ -380,6 +417,11 @@ def parse_args():
         help="Optional registered driver name for the camera session.",
     )
 
+    parser.add_argument(
+        "--rscript",
+        help="Full path of Rscript.exe, if it is not found automatically.",
+    )
+
     return parser.parse_args()
 
 
@@ -394,7 +436,7 @@ def main():
         check_python_environment()
         check_configuration_and_database()
         check_models()
-        check_r_environment()
+        check_r_environment(args.rscript)
 
         print_step("Starting system components...")
 
