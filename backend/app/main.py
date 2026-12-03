@@ -17,6 +17,7 @@ from backend.app.routers import (
     drivers,
     face_embeddings,
     me,
+    scores,
     sessions,
     users,
 )
@@ -41,6 +42,7 @@ app.include_router(face_embeddings.router)
 app.include_router(dashboard.router)
 app.include_router(users.router)
 app.include_router(me.router)
+app.include_router(scores.router)
 
 
 # ---------------------------------------------------------------------------

@@ -29,6 +29,7 @@ from sqlalchemy.orm import Session
 
 from backend.app.database import get_db
 from backend.app.models import BehaviorEvent, Driver, MonitoringSession
+from backend.app.scoring import session_score, summarize
 from backend.app.schemas import (
     DriverStatistics,
     EventBatch,
@@ -546,6 +547,7 @@ def build_driver_statistics(db: Session, driver: Driver) -> DriverStatistics:
         summary.behavior_counts = entry["counts"]
         summary.event_count = sum(entry["counts"].values())
         summary.alert_count = entry["alerts"]
+        summary.score = session_score(entry["counts"], s.status)
 
         summaries.append(summary)
 
@@ -569,5 +571,6 @@ def build_driver_statistics(db: Session, driver: Driver) -> DriverStatistics:
             x.alert_count for x in summaries
         ),
         behavior_counts=totals,
+        score=summarize([x.score for x in reversed(summaries) if x.score is not None]),
         sessions=summaries,
     )

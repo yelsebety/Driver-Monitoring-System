@@ -192,6 +192,16 @@ class SessionSummary(SessionRead):
     event_count: int = 0
     alert_count: int = 0
     behavior_counts: dict[str, int] = {}
+    score: float | None = None            # 0-100 driving score (see scoring.py); None = too short / running
+
+
+class ScoreSummary(BaseModel):
+    """A driver's score: the mean of their session scores with a 95% confidence interval."""
+    scored_sessions: int = 0
+    mean: float | None = None
+    sd: float | None = None
+    ci_low: float | None = None
+    ci_high: float | None = None
 
 
 class DriverStatistics(BaseModel):
@@ -206,7 +216,35 @@ class DriverStatistics(BaseModel):
     total_events: int
     total_alerts: int
     behavior_counts: dict[str, int]
+    score: ScoreSummary = ScoreSummary()
     sessions: list[SessionSummary]        # newest first
+
+
+class ScoreRules(BaseModel):
+    """How the score is computed, so the dashboard can explain it."""
+    weights: dict[str, float]
+    min_events: int
+    min_sessions_for_rank: int
+
+
+class LeaderboardRow(ScoreSummary):
+    rank: int | None = None               # None = not enough scored sessions to be ranked
+    driver_id: uuid.UUID
+    full_name: str
+    session_scores: list[float] = []      # oldest first, for the comparison statistics
+
+
+class Leaderboard(BaseModel):
+    rules: ScoreRules
+    ranked_drivers: int
+    drivers: list[LeaderboardRow]         # ranked drivers first (best first), then the others
+
+
+class MyRank(ScoreSummary):
+    """A driver's own place, WITHOUT other drivers' names or scores."""
+    rank: int | None = None
+    ranked_drivers: int
+    rules: ScoreRules
 
 # ---------------------------------------------------------------------------
 # Face embeddings

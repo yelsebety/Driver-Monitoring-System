@@ -20,7 +20,9 @@
 #   Statistics       - results of scripts/run_statistics.R (+ a button to re-run it)
 #   Session Explorer - one session as a timeline and a table
 #   Drivers          - registered drivers, from the database (needs uvicorn running)
-#   Driver Dashboard - one driver's statistics, sessions and events, from the database
+#   Driver Dashboard - one driver's statistics, score, sessions and events, from the database
+#   Leaderboard      - every driver's driving score (95% CI), rank, and tests of
+#                      whether the drivers really differ
 #   Admin            - add / edit / deactivate drivers, face enrollment status,
 #                      and sessions where the driver was not recognized
 #
@@ -79,6 +81,7 @@ stat_card <- function(title, value, color = "#37474f") {
 source(file.path(ROOT, "frontend", "modules", "mod_drivers.R"), local = TRUE)
 source(file.path(ROOT, "frontend", "modules", "mod_admin.R"), local = TRUE)
 source(file.path(ROOT, "frontend", "modules", "mod_my_dashboard.R"), local = TRUE)
+source(file.path(ROOT, "frontend", "modules", "mod_leaderboard.R"), local = TRUE)
 
 # ---------- user interface ----------
 ui <- fluidPage(
@@ -209,6 +212,7 @@ main_ui <- function(user) {
       # ---- 5 + 6. Drivers and one driver's dashboard (from the database) ----
       drivers_list_ui("drv"),
       driver_dashboard_ui("drv"),
+      leaderboard_ui("lb"),                 # frontend/modules/mod_leaderboard.R
 
       # ---- 7. Admin (frontend/modules/mod_admin.R): admins only ----
       if (is_admin) admin_ui("adm")
@@ -319,6 +323,7 @@ server <- function(input, output, session) {
     }
     if (is.null(started$drivers)) {
       drivers_server("drv", parent_session = session)      # frontend/modules/mod_drivers.R
+      leaderboard_server("lb")                               # frontend/modules/mod_leaderboard.R
       started$drivers <- TRUE
     }
     if (identical(u$role, "admin") && is.null(started$admin)) {

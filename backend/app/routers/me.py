@@ -3,6 +3,8 @@
     GET /me/driver                         my driver profile
     GET /me/statistics                     my totals and my sessions
     GET /me/sessions/{session_id}/events   the events of ONE of my sessions
+    GET /me/rank                           my score and my place among the drivers
+                                           (no other driver's name or score)
 
 Only driver logins can use these. The driver is taken from the login token,
 never from the request, so a driver can never ask for another driver's data:
@@ -18,7 +20,9 @@ from backend.app.database import get_db
 from backend.app.models import Driver, MonitoringSession, User
 from backend.app.routers.auth import require_driver
 from backend.app.routers.sessions import build_driver_statistics, query_session_events
-from backend.app.schemas import DriverRead, DriverStatistics, EventRead
+from backend.app.scoring import all_driver_scores, rank_drivers, summarize
+from backend.app.routers.scores import score_rules
+from backend.app.schemas import DriverRead, DriverStatistics, EventRead, MyRank
 
 router = APIRouter(prefix="/me", tags=["My data (driver login)"])
 
@@ -61,3 +65,21 @@ def my_session_events(
     if session is None or session.driver_id != current_user.driver_id:
         raise HTTPException(status_code=404, detail="Session not found")
     return query_session_events(db, session_id, limit, offset)
+
+
+@router.get("/rank", response_model=MyRank)
+def my_rank(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_driver),
+):
+    """My score and my rank ("#2 of 3 drivers"). Other drivers stay anonymous:
+    only how many drivers are ranked is returned."""
+    scores = all_driver_scores(db)
+    ranks = rank_drivers(scores)
+    mine = scores.get(current_user.driver_id, [])
+    return MyRank(
+        **summarize(mine),
+        rank=ranks.get(current_user.driver_id),
+        ranked_drivers=len(ranks),
+        rules=score_rules(),
+    )

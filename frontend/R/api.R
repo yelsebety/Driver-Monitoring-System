@@ -181,6 +181,7 @@ api_statistics_at <- function(path) {
       termination_reason = if (is.null(s$termination_reason)) NA_character_ else s$termination_reason,
       event_count = as.integer(s$event_count),
       alert_count = as.integer(s$alert_count),
+      score = if (is.null(s$score)) NA_real_ else as.numeric(s$score),   # 0-100, NA = not scored
       t(counts),
       check.names = FALSE,
       stringsAsFactors = FALSE
@@ -380,4 +381,45 @@ api_update_user <- function(user_id, full_name = NULL, email = NULL, is_active =
 # Admin: set a new starting password for a login
 api_reset_password <- function(user_id, new_password) {
   api_send("POST", paste0("users/", user_id, "/password"), list(new_password = new_password))
+}
+
+# ---------------------------------------------------------------------------
+# Driving scores (backend/app/scoring.py explains the formula)
+# ---------------------------------------------------------------------------
+
+# Staff: every active driver's score and rank.
+# Returns list(rules, ranked_drivers, drivers = data frame, scores = long data frame
+# with one row per scored session: driver, score) for the comparison statistics.
+api_leaderboard <- function() {
+  res <- api_get("leaderboard", timeout_seconds = 15)
+  rows <- res$drivers
+  num <- function(x) if (is.null(x)) NA_real_ else as.numeric(x)
+  if (length(rows) == 0 || NROW(rows) == 0) {
+    drivers <- data.frame(rank = integer(), driver_id = character(), full_name = character(),
+                          scored_sessions = integer(), mean = numeric(), sd = numeric(),
+                          ci_low = numeric(), ci_high = numeric(), stringsAsFactors = FALSE)
+    scores <- data.frame(driver = character(), score = numeric(), stringsAsFactors = FALSE)
+  } else {
+    drivers <- data.frame(
+      rank = vapply(seq_len(nrow(rows)), function(i) num(rows$rank[i]), numeric(1)),
+      driver_id = rows$driver_id,
+      full_name = rows$full_name,
+      scored_sessions = as.integer(rows$scored_sessions),
+      mean = num(rows$mean), sd = num(rows$sd),
+      ci_low = num(rows$ci_low), ci_high = num(rows$ci_high),
+      stringsAsFactors = FALSE
+    )
+    scores <- do.call(rbind, lapply(seq_len(nrow(rows)), function(i) {
+      s <- unlist(rows$session_scores[[i]])
+      if (length(s) == 0) return(NULL)
+      data.frame(driver = rows$full_name[i], score = as.numeric(s), stringsAsFactors = FALSE)
+    }))
+    if (is.null(scores)) scores <- data.frame(driver = character(), score = numeric())
+  }
+  list(rules = res$rules, ranked_drivers = res$ranked_drivers, drivers = drivers, scores = scores)
+}
+
+# A driver login: my score and rank ("#2 of 3"), without other drivers' names
+api_my_rank <- function() {
+  api_get("me/rank")
 }

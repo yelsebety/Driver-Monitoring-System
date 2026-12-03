@@ -62,6 +62,7 @@ dashboard_body_ui <- function(ns) {
   tagList(
     uiOutput(ns("message")),
     uiOutput(ns("cards")),
+    uiOutput(ns("score_card")),
     fluidRow(
       column(6, plotOutput(ns("behavior_plot"), height = "300px")),
       column(6, plotOutput(ns("trend_plot"), height = "300px"))
@@ -178,6 +179,37 @@ drivers_server <- function(id, parent_session, tabs_id = "main_tabs") {
   })
 }
 
+# Mean of some session scores with a 95% confidence interval (t distribution).
+# The same formula as the API (backend/app/scoring.py).
+score_summary <- function(scores) {
+  scores <- scores[!is.na(scores)]
+  n <- length(scores)
+  out <- list(n = n, mean = NA_real_, low = NA_real_, high = NA_real_)
+  if (n == 0) return(out)
+  out$mean <- mean(scores)
+  if (n >= 2) {
+    half <- qt(0.975, n - 1) * sd(scores) / sqrt(n)
+    out$low <- max(0, out$mean - half)
+    out$high <- min(100, out$mean + half)
+  }
+  out
+}
+
+score_color <- function(x) {
+  if (is.na(x)) "#78909c" else if (x >= 80) "#2e7d32" else if (x >= 60) "#ef6c00" else "#c62828"
+}
+
+score_text <- function(sm) {
+  if (sm$n == 0) return("No scored sessions yet")
+  ci <- if (is.na(sm$low)) "one session: no interval yet"
+        else sprintf("95%% CI %.0f-%.0f", sm$low, sm$high)
+  sprintf("%d scored session%s, %s", sm$n, if (sm$n == 1) "" else "s", ci)
+}
+
+SCORE_RULE_TEXT <- paste(
+  "Each session: 100 minus a penalty for the share of time drowsy (x3), on the phone (x2),",
+  "distracted (x1.5), eating or drinking (x1). Sessions under 30 seconds get no score.")
+
 # Fills the outputs of dashboard_body_ui().
 #   stats       = reactive: the answer of api_driver_statistics() / api_my_statistics()
 #   load_events = function(session_id): api_session_events or api_my_session_events
@@ -223,6 +255,20 @@ dashboard_body_server <- function(input, output, session, stats, api_up, load_ev
                           BEHAVIOR_COLORS[["Using Phone"]])),
       column(2, stat_card("Alerts", sum(ss$alert_count), "#c62828"))
     )
+  })
+
+  output$score_card <- renderUI({
+    ss <- sessions()
+    req(ss, nrow(ss) > 0)
+    sm <- score_summary(ss$score)
+    fluidRow(column(12, div(class = "card",
+      div(class = "card-title", "Driving score, chosen sessions (0-100, higher is safer)"),
+      div(class = "card-value", style = paste0("color:", score_color(sm$mean)),
+          if (is.na(sm$mean)) "-" else sprintf("%.0f", sm$mean),
+          span(style = "font-size:15px; color:#777; font-weight:normal; margin-left:12px",
+               score_text(sm))),
+      div(style = "color:#999; font-size:12px", SCORE_RULE_TEXT)
+    )))
   })
 
   output$behavior_plot <- renderPlot({
@@ -275,6 +321,7 @@ dashboard_body_server <- function(input, output, session, stats, api_up, load_ev
                         vapply(ss$duration_seconds, format_duration, character(1))),
       Status = ss$status,
       `End reason` = ifelse(is.na(ss$termination_reason), "", ss$termination_reason),
+      Score = ifelse(is.na(ss$score), "-", sprintf("%.0f", ss$score)),
       Events = ss$event_count,
       Alerts = ss$alert_count,
       Drowsy = ss$Drowsy,
