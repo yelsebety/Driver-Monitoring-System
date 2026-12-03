@@ -5,6 +5,11 @@
 #   shiny::runApp("frontend", launch.browser = TRUE)
 #
 # Tabs
+# Login: every user logs in first (email + password, checked by FastAPI).
+#   admin    sees every tab, including Admin
+#   observer sees every tab except Admin
+# The login lasts 30 minutes; after that the login page comes back.
+#
 # Data: from the database through FastAPI (uvicorn must run). If the API does not
 # answer, every tab falls back to the CSV files in data/sessions automatically.
 #   Live Monitor     - the newest session, refreshed every second, while
@@ -84,95 +89,193 @@ ui <- fluidPage(
                     text-align: center; color: white; margin: 10px 0 18px 0; }
     .summary-box { background: white; padding: 16px; border-radius: 8px;
                    font-family: monospace; white-space: pre-wrap; font-size: 13px; }
+    .login-box { max-width: 380px; margin: 90px auto; background: white; padding: 30px;
+                 border-radius: 10px; box-shadow: 0 2px 8px rgba(0,0,0,.15); }
+    .login-error { color: #c62828; margin-top: 12px; font-weight: bold; }
+    .login-hint { color: #999; font-size: 12px; margin-top: 18px; }
+    .topbar { display: flex; justify-content: space-between; align-items: center;
+              margin: 15px 0 10px 0; }
+    .topbar .who { color: #555; }
+    .role-badge { background: #37474f; color: white; border-radius: 10px;
+                  padding: 2px 10px; font-size: 12px; margin: 0 10px; }
+  ")),
+  # Pressing Enter in the password box clicks "Log in"
+  tags$script(HTML("
+    $(document).on('keyup', '#login_password', function(e) {
+      if (e.key === 'Enter') { $('#login_btn').click(); }
+    });
   "))),
-  titlePanel("Driver Monitoring System"),
+  uiOutput("page")
+)
 
-  tabsetPanel(
-    id = "main_tabs",
-    # ---- 1. Live monitor ----
-    tabPanel("Live Monitor",
-      br(),
-      p("Start the API (uvicorn) and the detector (python -m backend.main). This page shows",
-        "the newest session every second. The camera sends its events every few seconds."),
-      uiOutput("live_banner"),
-      uiOutput("live_cards"),
-      h4("Recent events"),
-      DTOutput("live_table")
-    ),
+# ---------- login page ----------
+login_ui <- function() {
+  div(class = "login-box",
+    h2("Driver Monitoring System"),
+    p("Please log in to continue."),
+    textInput("login_email", "Email", width = "100%"),
+    passwordInput("login_password", "Password", width = "100%"),
+    actionButton("login_btn", "Log in", class = "btn-primary", width = "100%"),
+    uiOutput("login_error"),
+    div(class = "login-hint", paste("API:", api_base_url()))
+  )
+}
 
-    # ---- 2. Overview charts ----
-    tabPanel("Overview",
-      br(),
-      fluidRow(
-        column(3,
-          div(class = "card",
-            selectInput("ov_driver", "Driver", choices = "All drivers"),
-            checkboxGroupInput("ov_sessions", "Sessions to include", choices = NULL),
-            helpText("S01-S04 were recorded before eating/drinking detection existed."),
-            actionButton("ov_reload", "Reload data")
-          ),
-          uiOutput("ov_counts")
-        ),
-        column(9,
-          selectInput("ov_chart", "Chart",
-            choices = c("Frequency of each behavior" = "frequency",
-                        "Risky events per session" = "events",
-                        "Duration of risky events per session" = "duration",
-                        "Confidence distribution" = "confidence",
-                        "When risky behaviors happen" = "time",
-                        "Session comparison" = "comparison")),
-          plotOutput("ov_plot", height = "480px")
-        )
+# ---------- the dashboard, shown after login ----------
+main_ui <- function(user) {
+  is_admin <- identical(user$role, "admin")
+  tagList(
+    div(class = "topbar",
+      h2("Driver Monitoring System", style = "margin:0"),
+      div(class = "who",
+        span(user$full_name),
+        span(class = "role-badge", user$role),
+        actionButton("logout", "Log out", class = "btn-sm")
       )
     ),
-
-    # ---- 3. Statistics ----
-    tabPanel("Statistics",
-      br(),
-      p("Results of scripts/run_statistics.R. Press the button after recording new sessions."),
-      actionButton("st_run", "Re-run statistics", class = "btn-primary"),
-      br(), br(),
-      fluidRow(
-        column(6, imageOutput("st_ear", height = "auto")),
-        column(6, imageOutput("st_conf", height = "auto"))
+    tabsetPanel(
+      id = "main_tabs",
+      # ---- 1. Live monitor ----
+      tabPanel("Live Monitor",
+        br(),
+        p("Start the API (uvicorn) and the detector (python -m backend.main). This page shows",
+          "the newest session every second. The camera sends its events every few seconds."),
+        uiOutput("live_banner"),
+        uiOutput("live_cards"),
+        h4("Recent events"),
+        DTOutput("live_table")
       ),
-      br(),
-      div(class = "summary-box", textOutput("st_summary"))
-    ),
 
-    # ---- 4. Session explorer ----
-    tabPanel("Session Explorer",
-      br(),
-      fluidRow(
-        column(3, div(class = "card", selectInput("se_session", "Session", choices = NULL))),
-        column(9, uiOutput("se_cards"))
+      # ---- 2. Overview charts ----
+      tabPanel("Overview",
+        br(),
+        fluidRow(
+          column(3,
+            div(class = "card",
+              selectInput("ov_driver", "Driver", choices = "All drivers"),
+              checkboxGroupInput("ov_sessions", "Sessions to include", choices = NULL),
+              helpText("S01-S04 were recorded before eating/drinking detection existed."),
+              actionButton("ov_reload", "Reload data")
+            ),
+            uiOutput("ov_counts")
+          ),
+          column(9,
+            selectInput("ov_chart", "Chart",
+              choices = c("Frequency of each behavior" = "frequency",
+                          "Risky events per session" = "events",
+                          "Duration of risky events per session" = "duration",
+                          "Confidence distribution" = "confidence",
+                          "When risky behaviors happen" = "time",
+                          "Session comparison" = "comparison")),
+            plotOutput("ov_plot", height = "480px")
+          )
+        )
       ),
-      plotOutput("se_timeline", height = "300px"),
-      DTOutput("se_table")
-    ),
 
-    # ---- 5 + 6. Drivers and one driver's dashboard (from the database) ----
-    drivers_list_ui("drv"),
-    driver_dashboard_ui("drv"),
+      # ---- 3. Statistics ----
+      tabPanel("Statistics",
+        br(),
+        p("Results of scripts/run_statistics.R. Press the button after recording new sessions."),
+        actionButton("st_run", "Re-run statistics", class = "btn-primary"),
+        br(), br(),
+        fluidRow(
+          column(6, imageOutput("st_ear", height = "auto")),
+          column(6, imageOutput("st_conf", height = "auto"))
+        ),
+        br(),
+        div(class = "summary-box", textOutput("st_summary"))
+      ),
 
-    # ---- 7. Admin (frontend/modules/mod_admin.R) ----
-    admin_ui("adm")
+      # ---- 4. Session explorer ----
+      tabPanel("Session Explorer",
+        br(),
+        fluidRow(
+          column(3, div(class = "card", selectInput("se_session", "Session", choices = NULL))),
+          column(9, uiOutput("se_cards"))
+        ),
+        plotOutput("se_timeline", height = "300px"),
+        DTOutput("se_table")
+      ),
+
+      # ---- 5 + 6. Drivers and one driver's dashboard (from the database) ----
+      drivers_list_ui("drv"),
+      driver_dashboard_ui("drv"),
+
+      # ---- 7. Admin (frontend/modules/mod_admin.R): admins only ----
+      if (is_admin) admin_ui("adm")
+    )
   )
-)
+}
 
 # ---------- server ----------
 server <- function(input, output, session) {
 
-  # Drivers + Driver Dashboard tabs (frontend/modules/mod_drivers.R)
-  drivers_server("drv", parent_session = session)
+  # ---------- login ----------
+  user <- reactiveVal(NULL)          # after login: full_name, email, role
+  login_error <- reactiveVal(NULL)
 
-  # Admin tab (frontend/modules/mod_admin.R)
-  admin_server("adm")
+  output$page <- renderUI({
+    if (is.null(user())) login_ui() else main_ui(user())
+  })
+
+  output$login_error <- renderUI({
+    msg <- login_error()
+    if (!is.null(msg)) div(class = "login-error", msg)
+  })
+
+  observeEvent(input$login_btn, {
+    email <- trimws(input$login_email)
+    password <- input$login_password
+    if (!nzchar(email) || !nzchar(password)) {
+      login_error("Please enter your email and password.")
+      return()
+    }
+    tryCatch({
+      api_set_token(api_login(email, password))   # this browser tab's own login
+      me <- api_me()
+      login_error(NULL)
+      user(me)
+    }, error = function(e) {
+      api_clear_token()
+      login_error(conditionMessage(e))
+    })
+  })
+
+  log_out <- function(message = NULL) {
+    api_clear_token()
+    user(NULL)
+    login_error(message)
+  }
+  observeEvent(input$logout, log_out())
+
+  # The login (token) expires after 30 minutes: check once a minute
+  observe({
+    invalidateLater(60000)
+    req(user())
+    tryCatch(api_me(),
+             api_unauthorized = function(e) log_out("Your session expired. Please log in again."),
+             error = function(e) NULL)       # API briefly unreachable: keep the user logged in
+  })
+
+  # The Drivers / Driver Dashboard / Admin parts start after the first login
+  started <- new.env()
+  observeEvent(user(), {
+    u <- user()
+    if (is.null(started$drivers)) {
+      drivers_server("drv", parent_session = session)      # frontend/modules/mod_drivers.R
+      started$drivers <- TRUE
+    }
+    if (identical(u$role, "admin") && is.null(started$admin)) {
+      admin_server("adm")                                    # frontend/modules/mod_admin.R
+      started$admin <- TRUE
+    }
+  })
 
   # All session data; reloaded by the button or after re-running statistics
   reload <- reactiveVal(0)
   observeEvent(input$ov_reload, reload(reload() + 1))
   all_data <- reactive({
+    req(user())                      # nothing is loaded before login
     reload()
     load_sessions_safe()
   })
@@ -205,6 +308,7 @@ server <- function(input, output, session) {
   # From the database (GET /live/state); from the newest CSV file if the API is off.
   # Both give: the last row, the recent risky rows, and how old the data is.
   live_data <- reactive({
+    req(user())
     invalidateLater(1000)
     st <- tryCatch(api_get("live/state", query = list(recent = 30), timeout_seconds = 2),
                    error = function(e) NULL)
