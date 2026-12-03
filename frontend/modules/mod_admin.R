@@ -8,6 +8,9 @@
 #     remove their face samples (only dates are shown, never face data)
 #   - list of "unknown driver" sessions, and assign one to a driver by hand
 #     (the session's identity becomes "manual"; Admin only)
+#   - login accounts: create a driver's login from the driver's panel (email +
+#     starting password), add admins / observers, set a new password,
+#     deactivate or re-activate a login
 #
 # Enrollment: the admin uploads 1-10 photos; the server checks each one (exactly
 # one clear face, not another driver) and keeps only the 128-number embedding.
@@ -51,7 +54,30 @@ admin_ui <- function(id) {
                             choices = NULL)),
       column(4, br(), actionButton(ns("assign"), "Assign session to driver",
                                    class = "btn-primary"))
-    )
+    ),
+    hr(),
+    h4("Login accounts"),
+    helpText("Who can log in to this dashboard. Admins see everything, observers see",
+             "every tab except Admin, and drivers see only their own dashboard.",
+             "A driver's login is created from that driver's panel above."),
+    fluidRow(
+      column(4,
+        div(class = "card",
+          h4("Add an admin or observer"),
+          textInput(ns("acc_name"), "Full name"),
+          textInput(ns("acc_email"), "Email"),
+          selectInput(ns("acc_role"), "Role", choices = c("Observer" = "observer", "Admin" = "admin")),
+          passwordInput(ns("acc_pw"), "Starting password (at least 8 characters)"),
+          actionButton(ns("acc_create"), "Create account", class = "btn-primary")
+        )
+      ),
+      column(8,
+        DTOutput(ns("users_table")),
+        helpText("Click an account to set a new password or to deactivate it."),
+        uiOutput(ns("account_actions"))
+      )
+    ),
+    br()
   )
 }
 
@@ -158,7 +184,8 @@ admin_server <- function(id) {
                  else
                    actionButton(ns("reactivate"), "Re-activate", class = "btn-success"))
         ),
-        h5("Face samples"),
+        uiOutput(ns("login_box")),
+        h5("Face samples", style = "margin-top:15px"),
         p(style = "color:#555",
           if (!is.null(d$face_consent_at) && !is.na(d$face_consent_at))
             paste("Consent to store face data given on",
@@ -315,6 +342,192 @@ admin_server <- function(id) {
         api_remove_face_sample(s$embedding_id[row])
         showNotification("Face sample removed.", type = "message")
         bump()
+      }, error = notify_error)
+    })
+
+    # ---------- login accounts ----------
+    users_changed <- reactiveVal(0)          # bumps after every account change
+    bump_users <- function() users_changed(users_changed() + 1)
+
+    users <- reactive({
+      input$refresh
+      users_changed()
+      req(api_up())
+      tryCatch(api_list_users(), error = function(e) NULL)
+    })
+
+    MIN_PASSWORD <- 8
+    password_ok <- function(pw) {
+      if (is.null(pw) || nchar(pw) < MIN_PASSWORD) {
+        showNotification(paste("The password needs at least", MIN_PASSWORD, "characters."),
+                         type = "warning")
+        return(FALSE)
+      }
+      TRUE
+    }
+    set_password <- function(user_id, pw, who) {
+      if (!password_ok(pw)) return()
+      tryCatch({
+        api_reset_password(user_id, pw)
+        showNotification(paste0("New password set for ", who, ". Give it to them; they can ",
+                                "change it after logging in."), type = "message", duration = 8)
+        bump_users()
+      }, error = notify_error)
+    }
+    set_active <- function(user_id, active, who) {
+      tryCatch({
+        api_update_user(user_id, is_active = active)
+        showNotification(paste0(who, "'s login ", if (active) "re-activated." else "deactivated."),
+                         type = "message")
+        bump_users()
+      }, error = notify_error)
+    }
+
+    # The chosen driver's login (a data frame with 0 or 1 row)
+    driver_login <- reactive({
+      d <- selected(); u <- users()
+      req(d, u)
+      u[!is.na(u$driver_id) & u$driver_id == d$driver_id, , drop = FALSE]
+    })
+
+    output$login_box <- renderUI({
+      d <- selected(); req(d)
+      login <- driver_login()
+      box <- function(...) div(style = "margin-top:15px; padding-top:10px; border-top:1px solid #eee",
+                               h5("Driver login"), ...)
+      if (nrow(login) == 1) {
+        box(
+          p(strong(login$email), " - ",
+            if (login$is_active) span(style = "color:#2e7d32", "can log in")
+            else span(style = "color:#c62828", "deactivated, cannot log in")),
+          fluidRow(
+            column(4, passwordInput(ns("drv_new_pw"), "New starting password")),
+            column(8, br(),
+                   actionButton(ns("drv_reset_pw"), "Set new password"),
+                   if (login$is_active)
+                     actionButton(ns("drv_login_off"), "Deactivate login", class = "btn-danger")
+                   else
+                     actionButton(ns("drv_login_on"), "Re-activate login", class = "btn-success"))
+          ),
+          helpText("With this login the driver sees only their own profile, sessions and statistics.")
+        )
+      } else if (!d$is_active) {
+        box(p("Deactivated drivers cannot get a login."))
+      } else {
+        box(
+          p("No login yet. Create one so", d$full_name, "can log in and see their own dashboard."),
+          fluidRow(
+            column(4, textInput(ns("drv_email"), "Login email",
+                                value = if (is.null(d$email) || is.na(d$email)) "" else d$email)),
+            column(4, passwordInput(ns("drv_pw"), "Starting password (8+ characters)")),
+            column(4, br(), actionButton(ns("drv_create_login"), "Create login", class = "btn-primary"))
+          ),
+          helpText("Give the driver this email and password. They can change the password",
+                   "after logging in (Change password, top right).")
+        )
+      }
+    })
+
+    observeEvent(input$drv_create_login, {
+      d <- selected(); req(d)
+      if (!nzchar(trimws(input$drv_email))) {
+        showNotification("Enter the email the driver will log in with.", type = "warning")
+        return()
+      }
+      if (!password_ok(input$drv_pw)) return()
+      tryCatch({
+        u <- api_create_user(input$drv_email, input$drv_pw, role = "driver", driver_id = d$driver_id)
+        showNotification(paste0("Login created for ", d$full_name, ": ", u$email), type = "message",
+                         duration = 8)
+        bump_users()
+      }, error = notify_error)
+    })
+    observeEvent(input$drv_reset_pw, {
+      l <- driver_login(); req(nrow(l) == 1)
+      set_password(l$user_id, input$drv_new_pw, l$full_name)
+    })
+    observeEvent(input$drv_login_off, {
+      l <- driver_login(); req(nrow(l) == 1)
+      set_active(l$user_id, FALSE, l$full_name)
+    })
+    observeEvent(input$drv_login_on, {
+      l <- driver_login(); req(nrow(l) == 1)
+      set_active(l$user_id, TRUE, l$full_name)
+    })
+
+    # ---- all accounts ----
+    output$users_table <- renderDT({
+      u <- users()
+      req(u)
+      validate(need(nrow(u) > 0, "No accounts yet."))
+      shown <- data.frame(
+        Name = u$full_name,
+        Email = u$email,
+        Role = u$role,
+        Driver = ifelse(is.na(u$driver_name), "", u$driver_name),
+        Status = ifelse(u$is_active, "Active", "Deactivated"),
+        check.names = FALSE
+      )
+      datatable(shown, rownames = FALSE, selection = "single",
+                options = list(dom = "ft", pageLength = 50)) |>
+        formatStyle("Status", color = styleEqual("Deactivated", "#c62828"))
+    })
+
+    selected_account <- reactive({
+      u <- users()
+      row <- input$users_table_rows_selected
+      if (is.null(u) || is.null(row) || row > nrow(u)) return(NULL)
+      u[row, , drop = FALSE]
+    })
+
+    output$account_actions <- renderUI({
+      a <- selected_account()
+      if (is.null(a)) return(NULL)
+      div(class = "card",
+        strong(paste0(a$full_name, " (", a$role, ") - ", a$email)),
+        fluidRow(
+          column(5, passwordInput(ns("acc_new_pw"), "New password")),
+          column(7, br(),
+                 actionButton(ns("acc_reset_pw"), "Set new password"),
+                 if (a$is_active)
+                   actionButton(ns("acc_off"), "Deactivate", class = "btn-danger")
+                 else
+                   actionButton(ns("acc_on"), "Re-activate", class = "btn-success"))
+        )
+      )
+    })
+
+    observeEvent(input$acc_reset_pw, {
+      a <- selected_account(); req(a)
+      set_password(a$user_id, input$acc_new_pw, a$full_name)
+    })
+    observeEvent(input$acc_off, {
+      a <- selected_account(); req(a)
+      set_active(a$user_id, FALSE, a$full_name)
+    })
+    observeEvent(input$acc_on, {
+      a <- selected_account(); req(a)
+      set_active(a$user_id, TRUE, a$full_name)
+    })
+
+    observeEvent(input$acc_create, {
+      if (nchar(trimws(input$acc_name)) < 2) {
+        showNotification("Enter the person's full name.", type = "warning")
+        return()
+      }
+      if (!nzchar(trimws(input$acc_email))) {
+        showNotification("Enter an email.", type = "warning")
+        return()
+      }
+      if (!password_ok(input$acc_pw)) return()
+      tryCatch({
+        u <- api_create_user(input$acc_email, input$acc_pw, role = input$acc_role,
+                             full_name = input$acc_name)
+        showNotification(paste0("Account created: ", u$email, " (", u$role, ")"), type = "message")
+        updateTextInput(session, "acc_name", value = "")
+        updateTextInput(session, "acc_email", value = "")
+        updateTextInput(session, "acc_pw", value = "")
+        bump_users()
       }, error = notify_error)
     })
 

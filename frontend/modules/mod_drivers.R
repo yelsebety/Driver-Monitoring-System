@@ -52,6 +52,14 @@ driver_dashboard_ui <- function(id) {
                                start = Sys.Date() - 30, end = Sys.Date())),
       column(3, br(), actionButton(ns("reload"), "Reload"))
     ),
+    dashboard_body_ui(ns)
+  )
+}
+
+# The part of a driver dashboard below the filters. Also used by "My dashboard"
+# (frontend/modules/mod_my_dashboard.R), where a driver sees only themselves.
+dashboard_body_ui <- function(ns) {
+  tagList(
     uiOutput(ns("message")),
     uiOutput(ns("cards")),
     fluidRow(
@@ -165,156 +173,165 @@ drivers_server <- function(id, parent_session, tabs_id = "main_tabs") {
       })
     })
 
-    # When another driver is chosen, set the dates to cover all their sessions
-    observeEvent(stats(), {
-      s <- stats()
-      req(s, !is.null(s$sessions))
-      days <- as.Date(s$sessions$started_at, tz = "Africa/Cairo")
-      updateDateRangeInput(session, "dates", start = min(days), end = max(max(days), Sys.Date()))
-    })
+    dashboard_body_server(input, output, session, stats = stats, api_up = api_up,
+                          load_events = api_session_events)
+  })
+}
 
-    sessions <- reactive({
-      s <- stats()
-      req(s)
-      if (is.null(s$sessions)) return(NULL)
-      days <- as.Date(s$sessions$started_at, tz = "Africa/Cairo")
-      keep <- days >= input$dates[1] & days <= input$dates[2]
-      s$sessions[keep, , drop = FALSE]
-    })
+# Fills the outputs of dashboard_body_ui().
+#   stats       = reactive: the answer of api_driver_statistics() / api_my_statistics()
+#   load_events = function(session_id): api_session_events or api_my_session_events
+# Needs inputs "dates" (date range) and outputs from dashboard_body_ui().
+dashboard_body_server <- function(input, output, session, stats, api_up, load_events) {
+  # When another driver is chosen, set the dates to cover all their sessions
+  observeEvent(stats(), {
+    s <- stats()
+    req(s, !is.null(s$sessions))
+    days <- as.Date(s$sessions$started_at, tz = "Africa/Cairo")
+    updateDateRangeInput(session, "dates", start = min(days), end = max(max(days), Sys.Date()))
+  })
 
-    output$message <- renderUI({
-      if (!api_up()) return(api_down_message())
-      s <- stats()
-      if (!is.null(s) && is.null(s$sessions)) {
-        div(class = "card", paste(s$full_name, "has no sessions yet."))
-      } else if (!is.null(sessions()) && nrow(sessions()) == 0) {
-        div(class = "card", "No sessions in the chosen dates.")
-      }
-    })
+  sessions <- reactive({
+    s <- stats()
+    req(s)
+    if (is.null(s$sessions)) return(NULL)
+    days <- as.Date(s$sessions$started_at, tz = "Africa/Cairo")
+    keep <- days >= input$dates[1] & days <= input$dates[2]
+    s$sessions[keep, , drop = FALSE]
+  })
 
-    output$cards <- renderUI({
-      ss <- sessions()
-      req(ss, nrow(ss) > 0)
-      fluidRow(
-        column(2, stat_card("Sessions", nrow(ss))),
-        column(2, stat_card("Driving time", format_duration(ss$duration_seconds))),
-        column(2, stat_card("Drowsy (~s)", sum(ss$Drowsy), BEHAVIOR_COLORS[["Drowsy"]])),
-        column(2, stat_card("Distracted (~s)", sum(ss$Distracted), BEHAVIOR_COLORS[["Distracted"]])),
-        column(2, stat_card("Phone / Eat / Drink (~s)",
-                            sum(ss$`Using Phone`) + sum(ss$Eating) + sum(ss$Drinking),
-                            BEHAVIOR_COLORS[["Using Phone"]])),
-        column(2, stat_card("Alerts", sum(ss$alert_count), "#c62828"))
-      )
-    })
+  output$message <- renderUI({
+    if (!api_up()) return(api_down_message())
+    s <- stats()
+    if (!is.null(s) && is.null(s$sessions)) {
+      div(class = "card", paste(s$full_name, "has no sessions yet."))
+    } else if (!is.null(sessions()) && nrow(sessions()) == 0) {
+      div(class = "card", "No sessions in the chosen dates.")
+    }
+  })
 
-    output$behavior_plot <- renderPlot({
-      ss <- sessions()
-      req(ss, nrow(ss) > 0)
-      totals <- data.frame(Behavior = factor(RISKY, levels = rev(RISKY)),
-                           Seconds = vapply(RISKY, function(b) sum(ss[[b]]), numeric(1)))
-      ggplot(totals, aes(Behavior, Seconds, fill = as.character(Behavior))) +
-        geom_col(show.legend = FALSE) +
-        geom_text(aes(label = Seconds), hjust = -0.2) +
-        coord_flip() +
-        scale_fill_manual(values = BEHAVIOR_COLORS) +
-        expand_limits(y = max(totals$Seconds) * 1.15 + 1) +
-        labs(title = "Risky behavior, all chosen sessions",
-             x = NULL, y = "Logged events (about 1 per second)") +
-        theme_minimal(base_size = 13)
-    })
+  output$cards <- renderUI({
+    ss <- sessions()
+    req(ss, nrow(ss) > 0)
+    fluidRow(
+      column(2, stat_card("Sessions", nrow(ss))),
+      column(2, stat_card("Driving time", format_duration(ss$duration_seconds))),
+      column(2, stat_card("Drowsy (~s)", sum(ss$Drowsy), BEHAVIOR_COLORS[["Drowsy"]])),
+      column(2, stat_card("Distracted (~s)", sum(ss$Distracted), BEHAVIOR_COLORS[["Distracted"]])),
+      column(2, stat_card("Phone / Eat / Drink (~s)",
+                          sum(ss$`Using Phone`) + sum(ss$Eating) + sum(ss$Drinking),
+                          BEHAVIOR_COLORS[["Using Phone"]])),
+      column(2, stat_card("Alerts", sum(ss$alert_count), "#c62828"))
+    )
+  })
 
-    output$trend_plot <- renderPlot({
-      ss <- sessions()
-      req(ss, nrow(ss) > 0)
-      ss <- ss[ss$event_count > 0, , drop = FALSE]
-      validate(need(nrow(ss) > 0, "No events recorded yet."))
-      ss <- ss[order(ss$started_at), , drop = FALSE]      # oldest -> newest
-      order_codes <- ss$session_code
-      trend <- rbind(
-        data.frame(Session = ss$session_code, Behavior = "Drowsy",
-                   Percent = 100 * ss$Drowsy / ss$event_count),
-        data.frame(Session = ss$session_code, Behavior = "Distracted",
-                   Percent = 100 * ss$Distracted / ss$event_count)
-      )
-      trend$Session <- factor(trend$Session, levels = order_codes)
-      ggplot(trend, aes(Session, Percent, color = Behavior, group = Behavior)) +
-        geom_line(linewidth = 1) +
-        geom_point(size = 3) +
-        scale_color_manual(values = BEHAVIOR_COLORS) +
-        labs(title = "Share of each session spent drowsy / distracted",
-             x = "Session (oldest to newest)", y = "% of the session", color = NULL) +
-        theme_minimal(base_size = 13) +
-        theme(legend.position = "top")
-    })
+  output$behavior_plot <- renderPlot({
+    ss <- sessions()
+    req(ss, nrow(ss) > 0)
+    totals <- data.frame(Behavior = factor(RISKY, levels = rev(RISKY)),
+                         Seconds = vapply(RISKY, function(b) sum(ss[[b]]), numeric(1)))
+    ggplot(totals, aes(Behavior, Seconds, fill = as.character(Behavior))) +
+      geom_col(show.legend = FALSE) +
+      geom_text(aes(label = Seconds), hjust = -0.2) +
+      coord_flip() +
+      scale_fill_manual(values = BEHAVIOR_COLORS) +
+      expand_limits(y = max(totals$Seconds) * 1.15 + 1) +
+      labs(title = "Risky behavior, all chosen sessions",
+           x = NULL, y = "Logged events (about 1 per second)") +
+      theme_minimal(base_size = 13)
+  })
 
-    output$sessions_table <- renderDT({
-      ss <- sessions()
-      req(ss, nrow(ss) > 0)
-      shown <- data.frame(
-        Session = ss$session_code,
-        Start = format(ss$started_at, "%Y-%m-%d %H:%M"),
-        Duration = ifelse(is.na(ss$duration_seconds), "running",
-                          vapply(ss$duration_seconds, format_duration, character(1))),
-        Status = ss$status,
-        `End reason` = ifelse(is.na(ss$termination_reason), "", ss$termination_reason),
-        Events = ss$event_count,
-        Alerts = ss$alert_count,
-        Drowsy = ss$Drowsy,
-        Distracted = ss$Distracted,
-        Phone = ss$`Using Phone`,
-        Eating = ss$Eating,
-        Drinking = ss$Drinking,
-        check.names = FALSE
-      )
-      datatable(shown, rownames = FALSE, selection = "single",
-                options = list(pageLength = 10, order = list(list(1, "desc"))))
-    })
+  output$trend_plot <- renderPlot({
+    ss <- sessions()
+    req(ss, nrow(ss) > 0)
+    ss <- ss[ss$event_count > 0, , drop = FALSE]
+    validate(need(nrow(ss) > 0, "No events recorded yet."))
+    ss <- ss[order(ss$started_at), , drop = FALSE]      # oldest -> newest
+    order_codes <- ss$session_code
+    trend <- rbind(
+      data.frame(Session = ss$session_code, Behavior = "Drowsy",
+                 Percent = 100 * ss$Drowsy / ss$event_count),
+      data.frame(Session = ss$session_code, Behavior = "Distracted",
+                 Percent = 100 * ss$Distracted / ss$event_count)
+    )
+    trend$Session <- factor(trend$Session, levels = order_codes)
+    ggplot(trend, aes(Session, Percent, color = Behavior, group = Behavior)) +
+      geom_line(linewidth = 1) +
+      geom_point(size = 3) +
+      scale_color_manual(values = BEHAVIOR_COLORS) +
+      labs(title = "Share of each session spent drowsy / distracted",
+           x = "Session (oldest to newest)", y = "% of the session", color = NULL) +
+      theme_minimal(base_size = 13) +
+      theme(legend.position = "top")
+  })
 
-    # ---------- One session ----------
-    chosen_session <- reactive({
-      ss <- sessions()
-      row <- input$sessions_table_rows_selected
-      req(ss, row, nrow(ss) >= row)
-      ss[row, , drop = FALSE]
-    })
+  output$sessions_table <- renderDT({
+    ss <- sessions()
+    req(ss, nrow(ss) > 0)
+    shown <- data.frame(
+      Session = ss$session_code,
+      Start = format(ss$started_at, "%Y-%m-%d %H:%M"),
+      Duration = ifelse(is.na(ss$duration_seconds), "running",
+                        vapply(ss$duration_seconds, format_duration, character(1))),
+      Status = ss$status,
+      `End reason` = ifelse(is.na(ss$termination_reason), "", ss$termination_reason),
+      Events = ss$event_count,
+      Alerts = ss$alert_count,
+      Drowsy = ss$Drowsy,
+      Distracted = ss$Distracted,
+      Phone = ss$`Using Phone`,
+      Eating = ss$Eating,
+      Drinking = ss$Drinking,
+      check.names = FALSE
+    )
+    datatable(shown, rownames = FALSE, selection = "single",
+              options = list(pageLength = 10, order = list(list(1, "desc"))))
+  })
 
-    session_events <- reactive({
-      tryCatch(api_session_events(chosen_session()$session_id), error = function(e) NULL)
-    })
+  # ---------- One session ----------
+  chosen_session <- reactive({
+    ss <- sessions()
+    row <- input$sessions_table_rows_selected
+    req(ss, row, nrow(ss) >= row)
+    ss[row, , drop = FALSE]
+  })
 
-    output$session_title <- renderUI({
-      s <- chosen_session()
-      h4(paste0("Session ", s$session_code, " - ", format(s$started_at, "%Y-%m-%d %H:%M")))
-    })
+  session_events <- reactive({
+    tryCatch(load_events(chosen_session()$session_id), error = function(e) NULL)
+  })
 
-    output$session_timeline <- renderPlot({
-      ev <- session_events()
-      validate(need(!is.null(ev) && nrow(ev) > 0, "This session has no events."))
-      ev$Behavior <- factor(ev$behavior, levels = BEHAVIORS)
-      ev$Seconds <- as.numeric(difftime(ev$timestamp, min(ev$timestamp), units = "secs"))
-      ev$End <- c(ev$Seconds[-1], max(ev$Seconds) + 1)
-      ggplot(ev, aes(xmin = Seconds, xmax = pmax(End, Seconds + 0.5), y = Behavior,
-                     color = Behavior)) +
-        geom_linerange(linewidth = 8, show.legend = FALSE) +
-        scale_color_manual(values = BEHAVIOR_COLORS, drop = FALSE) +
-        scale_y_discrete(drop = FALSE, limits = rev(BEHAVIORS)) +
-        labs(x = "Seconds since session start", y = NULL) +
-        theme_minimal(base_size = 13)
-    })
+  output$session_title <- renderUI({
+    s <- chosen_session()
+    h4(paste0("Session ", s$session_code, " - ", format(s$started_at, "%Y-%m-%d %H:%M")))
+  })
 
-    output$events_table <- renderDT({
-      ev <- session_events()
-      req(ev, nrow(ev) > 0)
-      shown <- data.frame(
-        Time = format(ev$timestamp, "%H:%M:%S"),
-        Behavior = ev$behavior,
-        EAR = round(ev$ear, 3),
-        `Head pose` = ev$head_pose,
-        Confidence = round(ev$confidence, 2),
-        Alert = ifelse(ev$alert_triggered, "ON", "OFF"),
-        check.names = FALSE
-      )
-      datatable(shown, rownames = FALSE, filter = "top", options = list(pageLength = 15))
-    })
+  output$session_timeline <- renderPlot({
+    ev <- session_events()
+    validate(need(!is.null(ev) && nrow(ev) > 0, "This session has no events."))
+    ev$Behavior <- factor(ev$behavior, levels = BEHAVIORS)
+    ev$Seconds <- as.numeric(difftime(ev$timestamp, min(ev$timestamp), units = "secs"))
+    ev$End <- c(ev$Seconds[-1], max(ev$Seconds) + 1)
+    ggplot(ev, aes(xmin = Seconds, xmax = pmax(End, Seconds + 0.5), y = Behavior,
+                   color = Behavior)) +
+      geom_linerange(linewidth = 8, show.legend = FALSE) +
+      scale_color_manual(values = BEHAVIOR_COLORS, drop = FALSE) +
+      scale_y_discrete(drop = FALSE, limits = rev(BEHAVIORS)) +
+      labs(x = "Seconds since session start", y = NULL) +
+      theme_minimal(base_size = 13)
+  })
+
+  output$events_table <- renderDT({
+    ev <- session_events()
+    req(ev, nrow(ev) > 0)
+    shown <- data.frame(
+      Time = format(ev$timestamp, "%H:%M:%S"),
+      Behavior = ev$behavior,
+      EAR = round(ev$ear, 3),
+      `Head pose` = ev$head_pose,
+      Confidence = round(ev$confidence, 2),
+      Alert = ifelse(ev$alert_triggered, "ON", "OFF"),
+      check.names = FALSE
+    )
+    datatable(shown, rownames = FALSE, filter = "top", options = list(pageLength = 15))
   })
 }

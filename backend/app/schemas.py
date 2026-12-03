@@ -276,4 +276,69 @@ class CurrentUserRead(BaseModel):
     user_id: uuid.UUID
     full_name: str
     email: EmailStr
-    role: Literal["admin", "observer"]
+    role: Literal["admin", "observer", "driver"]
+    driver_id: uuid.UUID | None = None      # only for role 'driver'
+
+
+class PasswordChange(BaseModel):
+    """A logged-in user changes their own password."""
+    current_password: str = Field(min_length=1)
+    new_password: str = Field(min_length=8, max_length=128)
+
+
+# ---------------------------------------------------------------------------
+# Login accounts (admin only)
+# ---------------------------------------------------------------------------
+
+class UserCreate(BaseModel):
+    """A new login. For role 'driver', driver_id says which driver it belongs to
+    (the name defaults to the driver's name)."""
+    full_name: str | None = Field(default=None, max_length=100)
+    email: EmailStr
+    password: str = Field(min_length=8, max_length=128)
+    role: Literal["admin", "observer", "driver"]
+    driver_id: uuid.UUID | None = None
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def clean_email(cls, v):
+        return _clean_email(v)
+
+    @field_validator("full_name", mode="before")
+    @classmethod
+    def clean_name(cls, v):
+        if v is None:
+            return None
+        v = str(v).strip()
+        return v or None
+
+
+class UserUpdate(BaseModel):
+    """Only the fields that are sent are changed."""
+    full_name: str | None = Field(default=None, min_length=1, max_length=100)
+    email: EmailStr | None = None
+    is_active: bool | None = None
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def clean_email(cls, v):
+        return _clean_email(v)
+
+
+class PasswordReset(BaseModel):
+    """An admin sets a new starting password for an account."""
+    new_password: str = Field(min_length=8, max_length=128)
+
+
+class UserRead(BaseModel):
+    """A login account. The password hash is never sent."""
+    model_config = ConfigDict(from_attributes=True)
+
+    user_id: uuid.UUID
+    full_name: str
+    email: str
+    role: str
+    driver_id: uuid.UUID | None = None
+    driver_name: str | None = None
+    is_active: bool
+    created_at: datetime

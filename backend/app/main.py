@@ -1,4 +1,3 @@
-
 """FastAPI backend for the Driver Monitoring System.
 
 Run from the project root, with the venv active:
@@ -17,7 +16,9 @@ from backend.app.routers import (
     dashboard,
     drivers,
     face_embeddings,
+    me,
     sessions,
+    users,
 )
 from backend.app.routers.auth import require_authenticated_user
 
@@ -38,6 +39,8 @@ app.include_router(drivers.router)
 app.include_router(sessions.router)
 app.include_router(face_embeddings.router)
 app.include_router(dashboard.router)
+app.include_router(users.router)
+app.include_router(me.router)
 
 
 # ---------------------------------------------------------------------------

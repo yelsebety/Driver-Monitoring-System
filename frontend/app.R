@@ -6,8 +6,10 @@
 #
 # Tabs
 # Login: every user logs in first (email + password, checked by FastAPI).
-#   admin    sees every tab, including Admin
+#   admin    sees every tab, including Admin (drivers, faces, login accounts)
 #   observer sees every tab except Admin
+#   driver   sees ONLY "My dashboard": their own profile, sessions and statistics
+# Everyone can change their own password (button at the top right).
 # The login lasts 30 minutes; after that the login page comes back.
 #
 # Data: from the database through FastAPI (uvicorn must run). If the API does not
@@ -76,6 +78,7 @@ stat_card <- function(title, value, color = "#37474f") {
 
 source(file.path(ROOT, "frontend", "modules", "mod_drivers.R"), local = TRUE)
 source(file.path(ROOT, "frontend", "modules", "mod_admin.R"), local = TRUE)
+source(file.path(ROOT, "frontend", "modules", "mod_my_dashboard.R"), local = TRUE)
 
 # ---------- user interface ----------
 ui <- fluidPage(
@@ -122,17 +125,23 @@ login_ui <- function() {
 }
 
 # ---------- the dashboard, shown after login ----------
+topbar_ui <- function(user) {
+  div(class = "topbar",
+    h2("Driver Monitoring System", style = "margin:0"),
+    div(class = "who",
+      span(user$full_name),
+      span(class = "role-badge", user$role),
+      actionButton("change_pw", "Change password", class = "btn-sm"),
+      actionButton("logout", "Log out", class = "btn-sm")
+    )
+  )
+}
+
 main_ui <- function(user) {
+  if (identical(user$role, "driver")) return(driver_ui(user))
   is_admin <- identical(user$role, "admin")
   tagList(
-    div(class = "topbar",
-      h2("Driver Monitoring System", style = "margin:0"),
-      div(class = "who",
-        span(user$full_name),
-        span(class = "role-badge", user$role),
-        actionButton("logout", "Log out", class = "btn-sm")
-      )
-    ),
+    topbar_ui(user),
     tabsetPanel(
       id = "main_tabs",
       # ---- 1. Live monitor ----
@@ -207,6 +216,16 @@ main_ui <- function(user) {
   )
 }
 
+# ---------- what a driver sees: only their own dashboard ----------
+driver_ui <- function(user) {
+  tagList(
+    topbar_ui(user),
+    tabsetPanel(id = "main_tabs",
+      my_dashboard_ui("me")                 # frontend/modules/mod_my_dashboard.R
+    )
+  )
+}
+
 # ---------- server ----------
 server <- function(input, output, session) {
 
@@ -248,6 +267,33 @@ server <- function(input, output, session) {
   }
   observeEvent(input$logout, log_out())
 
+  # ---------- change my password (every role) ----------
+  observeEvent(input$change_pw, {
+    showModal(modalDialog(
+      title = "Change password",
+      passwordInput("pw_current", "Current password"),
+      passwordInput("pw_new", "New password (at least 8 characters)"),
+      passwordInput("pw_new2", "New password again"),
+      uiOutput("pw_error"),
+      footer = tagList(modalButton("Cancel"),
+                       actionButton("pw_save", "Change password", class = "btn-primary"))
+    ))
+  })
+  pw_error <- reactiveVal(NULL)
+  output$pw_error <- renderUI({
+    if (!is.null(pw_error())) div(class = "login-error", pw_error())
+  })
+  observeEvent(input$change_pw, pw_error(NULL))
+  observeEvent(input$pw_save, {
+    if (nchar(input$pw_new) < 8) return(pw_error("The new password needs at least 8 characters."))
+    if (!identical(input$pw_new, input$pw_new2)) return(pw_error("The two new passwords are not the same."))
+    tryCatch({
+      api_change_password(input$pw_current, input$pw_new)
+      removeModal()
+      showNotification("Your password was changed.", type = "message")
+    }, error = function(e) pw_error(conditionMessage(e)))
+  })
+
   # The login (token) expires after 30 minutes: check once a minute
   observe({
     invalidateLater(60000)
@@ -257,10 +303,20 @@ server <- function(input, output, session) {
              error = function(e) NULL)       # API briefly unreachable: keep the user logged in
   })
 
-  # The Drivers / Driver Dashboard / Admin parts start after the first login
+  # Admins and observers see all drivers' data; drivers only their own
+  is_staff <- reactive(!is.null(user()) && user()$role %in% c("admin", "observer"))
+
+  # The Drivers / Driver Dashboard / Admin / My dashboard parts start after the first login
   started <- new.env()
   observeEvent(user(), {
     u <- user()
+    if (identical(u$role, "driver")) {
+      if (is.null(started$me)) {
+        my_dashboard_server("me")                            # frontend/modules/mod_my_dashboard.R
+        started$me <- TRUE
+      }
+      return()
+    }
     if (is.null(started$drivers)) {
       drivers_server("drv", parent_session = session)      # frontend/modules/mod_drivers.R
       started$drivers <- TRUE
@@ -275,7 +331,7 @@ server <- function(input, output, session) {
   reload <- reactiveVal(0)
   observeEvent(input$ov_reload, reload(reload() + 1))
   all_data <- reactive({
-    req(user())                      # nothing is loaded before login
+    req(is_staff())                  # nothing is loaded before login, nor for drivers
     reload()
     load_sessions_safe()
   })
@@ -308,7 +364,7 @@ server <- function(input, output, session) {
   # From the database (GET /live/state); from the newest CSV file if the API is off.
   # Both give: the last row, the recent risky rows, and how old the data is.
   live_data <- reactive({
-    req(user())
+    req(is_staff())
     invalidateLater(1000)
     st <- tryCatch(api_get("live/state", query = list(recent = 30), timeout_seconds = 2),
                    error = function(e) NULL)

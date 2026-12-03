@@ -144,8 +144,17 @@ api_list_drivers <- function(include_inactive = FALSE, search = NULL) {
 # One driver's totals and every session's counts (GET /drivers/{id}/statistics).
 # Returns a list; $sessions is a data frame with one column per behavior.
 api_driver_statistics <- function(driver_id) {
+  api_statistics_at(c("drivers", driver_id, "statistics"))
+}
+
+# A driver login: MY totals and sessions (same shape as api_driver_statistics)
+api_my_statistics <- function() {
+  api_statistics_at(c("me", "statistics"))
+}
+
+api_statistics_at <- function(path) {
   req <- request(api_base_url()) |>
-    req_url_path_append("drivers", driver_id, "statistics") |>
+    req_url_path_append(paste(path, collapse = "/")) |>
     req_timeout(10) |>
     api_authorize() |>
     req_error(is_error = function(resp) FALSE)
@@ -183,7 +192,20 @@ api_driver_statistics <- function(driver_id) {
 
 # The events of one session, in time order, as a data frame
 api_session_events <- function(session_id, limit = 10000) {
-  ev <- api_get(paste0("sessions/", session_id, "/events"), query = list(limit = limit))
+  events_to_frame(api_get(paste0("sessions/", session_id, "/events"), query = list(limit = limit)))
+}
+
+# A driver login: the events of one of MY sessions (another driver's session -> error 404)
+api_my_session_events <- function(session_id, limit = 10000) {
+  events_to_frame(api_get(paste0("me/sessions/", session_id, "/events"), query = list(limit = limit)))
+}
+
+# A driver login: my driver profile
+api_my_driver <- function() {
+  api_get("me/driver")
+}
+
+events_to_frame <- function(ev) {
   if (length(ev) == 0) return(NULL)
   ev <- as.data.frame(ev, stringsAsFactors = FALSE)
   ev$timestamp <- parse_api_time(ev$timestamp)
@@ -231,9 +253,9 @@ api_send <- function(method, path, body = NULL, timeout_seconds = 10) {
   resp <- tryCatch(req_perform(req), error = function(e) {
     stop("Cannot reach the API at ", api_base_url(), ". Is uvicorn running?", call. = FALSE)
   })
-  out <- resp_body_json(resp, simplifyVector = TRUE)
   if (resp_status(resp) >= 400) api_stop(resp_status(resp), api_error_text(resp_body_json(resp)))
-  out
+  if (!resp_has_body(resp)) return(invisible(NULL))   # e.g. 204 No Content
+  resp_body_json(resp, simplifyVector = TRUE)
 }
 
 api_create_driver <- function(full_name, email = NULL) {
@@ -310,4 +332,52 @@ api_enroll_face_photos <- function(driver_id, paths, names = basename(paths), co
   })
   if (resp_status(resp) >= 400) api_stop(resp_status(resp), api_error_text(resp_body_json(resp)))
   resp_body_json(resp, simplifyVector = TRUE)
+}
+
+# ---------------------------------------------------------------------------
+# Login accounts
+# ---------------------------------------------------------------------------
+
+# Any logged-in user: change MY password (the current one is required)
+api_change_password <- function(current_password, new_password) {
+  api_send("POST", "auth/change-password",
+           list(current_password = current_password, new_password = new_password))
+}
+
+# Admin: every login account as a data frame (never the passwords)
+api_list_users <- function() {
+  res <- api_get("users")
+  if (length(res) == 0) {
+    return(data.frame(user_id = character(), full_name = character(), email = character(),
+                      role = character(), driver_id = character(), driver_name = character(),
+                      is_active = logical(), created_at = character(), stringsAsFactors = FALSE))
+  }
+  res <- as.data.frame(res, stringsAsFactors = FALSE)
+  for (col in c("driver_id", "driver_name")) {
+    if (is.null(res[[col]])) res[[col]] <- NA_character_
+  }
+  res
+}
+
+# Admin: create a login. role = "admin", "observer" or "driver".
+# A driver login needs driver_id (its name defaults to the driver's name).
+api_create_user <- function(email, password, role, full_name = NULL, driver_id = NULL) {
+  body <- list(email = trimws(email), password = password, role = role)
+  if (!is.null(full_name) && nzchar(trimws(full_name))) body$full_name <- trimws(full_name)
+  if (!is.null(driver_id)) body$driver_id <- driver_id
+  api_send("POST", "users", body)
+}
+
+# Admin: change name / email or (de)activate a login. Only the fields given are changed.
+api_update_user <- function(user_id, full_name = NULL, email = NULL, is_active = NULL) {
+  body <- list()
+  if (!is.null(full_name)) body$full_name <- trimws(full_name)
+  if (!is.null(email)) body$email <- trimws(email)
+  if (!is.null(is_active)) body$is_active <- is_active
+  api_send("PATCH", paste0("users/", user_id), body)
+}
+
+# Admin: set a new starting password for a login
+api_reset_password <- function(user_id, new_password) {
+  api_send("POST", paste0("users/", user_id, "/password"), list(new_password = new_password))
 }

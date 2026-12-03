@@ -1,4 +1,3 @@
-
 """Authentication endpoints and current-user authorization."""
 
 from uuid import UUID
@@ -13,17 +12,32 @@ from hmac import compare_digest
 from fastapi import Header
 
 from backend.app.database import get_db
-from backend.app.models import User
+from backend.app.models import Driver, User
 from backend.app.schemas import (
     LoginRequest,
     TokenResponse,
     CurrentUserRead,
+    PasswordChange,
 )
 from backend.app.security import (
     verify_password,
     create_access_token,
     decode_access_token,
+    password_hasher,
 )
+
+ROLES = ("admin", "observer", "driver")
+STAFF_ROLES = ("admin", "observer")
+
+
+def _account_is_usable(db: Session, user: User) -> bool:
+    """Active account, and for a driver login: the driver profile is active too."""
+    if not user.is_active:
+        return False
+    if user.role == "driver":
+        driver = db.get(Driver, user.driver_id) if user.driver_id else None
+        return driver is not None and driver.is_active
+    return True
 
 
 router = APIRouter(
@@ -63,7 +77,7 @@ def login(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    if not user.is_active:
+    if not _account_is_usable(db, user):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="This account has been deactivated",
@@ -118,10 +132,10 @@ def get_current_user(
         select(User).where(User.user_id == user_uuid)
     )
 
-    if user is None or not user.is_active:
+    if user is None or not _account_is_usable(db, user):
         raise credentials_exception
 
-    if user.role not in ("admin", "observer"):
+    if user.role not in ROLES:
         raise credentials_exception
 
     return user
@@ -140,15 +154,63 @@ def get_me(
     return current_user
 
 
+@router.post("/change-password", status_code=status.HTTP_204_NO_CONTENT)
+def change_password(
+    body: PasswordChange,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Any logged-in user changes their own password (the current one is required)."""
+
+    if not verify_password(body.current_password, current_user.password_hash):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="The current password is not correct",
+        )
+    if body.new_password == body.current_password:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="The new password must be different from the current one",
+        )
+
+    current_user.password_hash = password_hasher.hash(body.new_password)
+    db.commit()
+
 
 # ---------------------------------------------------------
 # ROLE-BASED ACCESS CONTROL
 # ---------------------------------------------------------
+# admin    : everything
+# observer : reads every driver's data (no changes)
+# driver   : ONLY their own data, through the /me endpoints
 
 def require_authenticated_user(
     current_user: User = Depends(get_current_user),
 ) -> User:
-    """Allow any active authenticated user."""
+    """Allow Admin and Observer accounts (the staff).
+
+    Driver logins are refused here: every endpoint that uses this shows data of
+    ALL drivers. Drivers use the /me endpoints instead."""
+
+    if current_user.role not in STAFF_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Drivers can only see their own data (use /me)",
+        )
+
+    return current_user
+
+
+def require_driver(
+    current_user: User = Depends(get_current_user),
+) -> User:
+    """Allow only Driver accounts (linked to a driver profile)."""
+
+    if current_user.role != "driver" or current_user.driver_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This page is only for driver accounts",
+        )
 
     return current_user
 

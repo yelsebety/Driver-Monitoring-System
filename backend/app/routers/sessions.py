@@ -1,4 +1,3 @@
-
 """Session and behavior-event endpoints.
 
 Used by the CAMERA PROGRAM:
@@ -16,6 +15,7 @@ Used by the DASHBOARD:
     GET /drivers/{driver_id}/statistics
 
 These endpoints require an authenticated Admin or Observer.
+A driver sees their own sessions through the /me endpoints (routers/me.py).
 """
 
 import re
@@ -425,6 +425,12 @@ def list_session_events(
 
     _get_session_or_404(db, session_id)
 
+    return query_session_events(db, session_id, limit, offset)
+
+
+def query_session_events(db: Session, session_id: uuid.UUID, limit: int, offset: int):
+    """A session's events in time order (shared with the driver's /me endpoints)."""
+
     return db.execute(
         select(BehaviorEvent)
         .where(BehaviorEvent.session_id == session_id)
@@ -480,6 +486,15 @@ def driver_statistics(
 
     if driver is None:
         raise HTTPException(status_code=404, detail="Driver not found")
+
+    return build_driver_statistics(db, driver)
+
+
+def build_driver_statistics(db: Session, driver: Driver) -> DriverStatistics:
+    """Totals and per-session counts for one driver
+    (shared with the driver's own /me/statistics endpoint)."""
+
+    driver_id = driver.driver_id
 
     sessions = db.execute(
         select(MonitoringSession)
