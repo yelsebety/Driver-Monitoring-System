@@ -423,3 +423,40 @@ api_leaderboard <- function() {
 api_my_rank <- function() {
   api_get("me/rank")
 }
+
+# ---------------------------------------------------------------------------
+# Scripts (scripts/run_statistics.R): log in once so the database can be read.
+# Inside the dashboard nothing happens (the dashboard login is used).
+# Uses DMS_EMAIL / DMS_PASSWORD if set, otherwise asks in the terminal.
+# Returns TRUE when logged in; FALSE means the CSV files will be used.
+# ---------------------------------------------------------------------------
+api_script_login <- function() {
+  if (!is.null(api_get_token())) return(invisible(TRUE))
+  if (tolower(Sys.getenv("DMS_DATA_SOURCE", "auto")) == "csv") return(invisible(FALSE))
+  if (!api_is_up()) return(invisible(FALSE))
+  email <- Sys.getenv("DMS_EMAIL")
+  password <- Sys.getenv("DMS_PASSWORD")
+  con <- NULL
+  ask <- function(prompt) {
+    if (interactive()) return(readline(prompt))
+    cat(prompt)
+    if (is.null(con)) {                 # one connection for both questions
+      con <<- file("stdin")
+      open(con)
+    }
+    answer <- readLines(con, n = 1)
+    if (length(answer) == 0) "" else answer
+  }
+  on.exit(if (!is.null(con)) close(con))
+  if (!nzchar(email)) email <- ask("Dashboard email (Enter = use the CSV files): ")
+  if (!nzchar(email)) return(invisible(FALSE))
+  if (!nzchar(password)) password <- ask("Password: ")
+  ok <- tryCatch({
+    api_set_token(api_login(email, password), session = NULL)
+    TRUE
+  }, error = function(e) {
+    message("Login failed: ", conditionMessage(e))
+    FALSE
+  })
+  invisible(ok)
+}

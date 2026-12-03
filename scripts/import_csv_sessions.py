@@ -7,6 +7,12 @@ Run from the project root, with the venv active and uvicorn running:
     python scripts/import_csv_sessions.py                    # imports every missing session
     python scripts/import_csv_sessions.py --driver "Ali Ahmed" --only S05 S06 S07
 
+Security (since the login update):
+- Reading sessions and drivers needs an ADMIN or OBSERVER login. The script asks for
+  your dashboard email and password (or set DMS_EMAIL / DMS_PASSWORD, or use --email).
+- Saving sessions uses the camera key, read from CAMERA_API_KEY in the project's .env
+  (the same key the camera program uses).
+
 - Sessions whose code (S05, S06, ...) is already in the database are SKIPPED,
   so running it twice never creates duplicates.
 - Without --driver, sessions are saved as 'unknown' (they appear in Overview
@@ -16,6 +22,8 @@ Run from the project root, with the venv active and uvicorn running:
 
 import argparse
 import csv
+import getpass
+import os
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -48,6 +56,27 @@ def read_csv(path):
     return events
 
 
+def camera_key():
+    """CAMERA_API_KEY from the project .env (via the backend settings)."""
+    sys.path.insert(0, str(PROJECT_ROOT))
+    try:
+        from backend.app.config import settings
+        return settings.camera_api_key
+    except Exception as e:  # missing .env or key
+        sys.exit(f"Cannot read CAMERA_API_KEY from the .env file ({e}).")
+
+
+def login(api, email):
+    """Logs in with a dashboard account and returns the 'Authorization' header."""
+    email = email or os.environ.get("DMS_EMAIL") or input("Dashboard email: ").strip()
+    password = os.environ.get("DMS_PASSWORD") or getpass.getpass("Password: ")
+    r = api.post("/auth/login", json={"email": email, "password": password})
+    if r.status_code != 200:
+        detail = r.json().get("detail") if r.headers.get("content-type", "").startswith("application/json") else r.text
+        sys.exit(f"Login failed ({r.status_code}): {detail}")
+    return {"Authorization": "Bearer " + r.json()["access_token"]}
+
+
 def main():
     parser = argparse.ArgumentParser(description="Import CSV sessions into the database")
     parser.add_argument("--url", default="http://127.0.0.1:8000", help="FastAPI address")
@@ -55,17 +84,25 @@ def main():
     parser.add_argument("--only", nargs="+", metavar="CODE",
                         help="Only these session codes, e.g. --only S05 S06")
     parser.add_argument("--dry-run", action="store_true", help="Show what would be imported, change nothing")
+    parser.add_argument("--email", help="Dashboard login (admin or observer); asked if not given")
     args = parser.parse_args()
 
     api = httpx.Client(base_url=args.url, timeout=30)
     try:
-        existing = {s["session_code"] for s in api.get("/sessions").raise_for_status().json()}
+        api.get("/health").raise_for_status()
     except httpx.HTTPError as e:
         sys.exit(f"Cannot reach the API at {args.url} ({e}). Start uvicorn first.")
 
+    staff = login(api, args.email)                       # for reading
+    camera = {"X-Camera-API-Key": camera_key()}          # for saving, like the camera program
+    r = api.get("/sessions", headers=staff)
+    if r.status_code == 403:
+        sys.exit("This account cannot read sessions: use an admin or observer login.")
+    existing = {s["session_code"] for s in r.raise_for_status().json()}
+
     driver_id, driver_name, identity = None, None, "unknown"
     if args.driver:
-        matches = [d for d in api.get("/drivers", params={"search": args.driver}).json()
+        matches = [d for d in api.get("/drivers", params={"search": args.driver}, headers=staff).json()
                    if d["full_name"].strip().lower() == args.driver.strip().lower()]
         if len(matches) != 1:
             sys.exit(f"No single active driver named '{args.driver}'. Check GET /drivers.")
@@ -96,7 +133,7 @@ def main():
             print(f"{code}: would import {len(events)} events ({who})")
             continue
 
-        session = api.post("/sessions/start", json={
+        session = api.post("/sessions/start", headers=camera, json={
             "session_code": code, "identity_status": identity,
             "driver_id": driver_id, "started_at": started,
         })
@@ -106,10 +143,10 @@ def main():
         session_id = session.json()["session_id"]
 
         for i in range(0, len(events), BATCH):
-            api.post(f"/sessions/{session_id}/events",
+            api.post(f"/sessions/{session_id}/events", headers=camera,
                      json={"events": events[i:i + BATCH]}).raise_for_status()
         # The CSVs do not record why old sessions ended, so the reason is 'other'
-        api.post(f"/sessions/{session_id}/stop",
+        api.post(f"/sessions/{session_id}/stop", headers=camera,
                  json={"termination_reason": "other", "ended_at": ended}).raise_for_status()
         print(f"{code}: imported {len(events)} events ({who})")
         imported += 1

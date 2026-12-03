@@ -1,0 +1,294 @@
+"""FastAPI backend, end to end: logins, roles, camera key, sessions, driver data,
+scores and login accounts.
+
+These tests need their OWN empty PostgreSQL database with pgvector, for example
+a new database "dms_test" in the Neon project (Neon -> Databases -> New database).
+Put its connection string in TEST_DATABASE_URL and run (PowerShell):
+
+    $env:TEST_DATABASE_URL = "postgresql://...neon.tech/dms_test?sslmode=require"
+    python -m pytest tests/test_api.py -v
+
+Without TEST_DATABASE_URL these tests are skipped. The test database is EMPTIED at
+the start of every run, so the tests refuse any database that already has the
+project's tables but was not created by these tests (e.g. the real database).
+"""
+
+import os
+import uuid
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+if not os.environ.get("TEST_DATABASE_URL"):
+    pytest.skip("TEST_DATABASE_URL is not set (see the top of tests/test_api.py)",
+                allow_module_level=True)
+
+from fastapi.testclient import TestClient
+from sqlalchemy import inspect, text
+
+from backend.app.config import settings
+from backend.app.database import Base, SessionLocal, engine
+from backend.app.main import app
+from backend.app.models import User
+from backend.app.security import password_hasher
+
+MARKER = "dms_pytest_marker"
+CAMERA = {"X-Camera-API-Key": settings.camera_api_key}
+PASSWORD = "test-pass-123"
+
+
+# ---------------------------------------------------------------- setup
+
+@pytest.fixture(scope="module")
+def client():
+    tables = set(inspect(engine).get_table_names())
+    if "users" in tables and MARKER not in tables:
+        pytest.exit("TEST_DATABASE_URL points to a database with real project tables. "
+                    "Use an EMPTY database for the tests.", returncode=1)
+    with engine.begin() as conn:
+        conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+        conn.execute(text(f"CREATE TABLE IF NOT EXISTS {MARKER} (created_at timestamptz DEFAULT now())"))
+    Base.metadata.create_all(engine)
+    names = ", ".join(t.name for t in Base.metadata.sorted_tables)
+    with engine.begin() as conn:
+        conn.execute(text(f"TRUNCATE {names} RESTART IDENTITY CASCADE"))
+
+    with SessionLocal() as db:
+        for name, email, role in [("Test Admin", "admin@test.example", "admin"),
+                                  ("Test Observer", "observer@test.example", "observer")]:
+            db.add(User(full_name=name, email=email, role=role, is_active=True,
+                        password_hash=password_hasher.hash(PASSWORD)))
+        db.commit()
+
+    with TestClient(app) as c:
+        yield c
+
+
+def login(client, email, password=PASSWORD):
+    r = client.post("/auth/login", json={"email": email, "password": password})
+    assert r.status_code == 200, r.text
+    return {"Authorization": "Bearer " + r.json()["access_token"]}
+
+
+@pytest.fixture(scope="module")
+def admin(client):
+    return login(client, "admin@test.example")
+
+
+@pytest.fixture(scope="module")
+def observer(client):
+    return login(client, "observer@test.example")
+
+
+def new_driver(client, admin, name=None):
+    name = name or f"Driver {uuid.uuid4().hex[:6]}"
+    r = client.post("/drivers", headers=admin,
+                    json={"full_name": name, "email": f"{uuid.uuid4().hex[:8]}@drivers.example"})
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+def record_session(client, driver_id, drowsy=0, phone=0, normal=100, identity="recognized"):
+    """What the camera program does: start, send events, stop."""
+    start = datetime.now(timezone.utc) - timedelta(minutes=10)
+    body = {"identity_status": identity, "started_at": start.isoformat()}
+    if driver_id:
+        body["driver_id"] = driver_id
+    r = client.post("/sessions/start", headers=CAMERA, json=body)
+    assert r.status_code == 201, r.text
+    sid = r.json()["session_id"]
+    behaviors = ["Drowsy"] * drowsy + ["Using Phone"] * phone + ["Normal"] * normal
+    events = [{"timestamp": (start + timedelta(seconds=i)).isoformat(), "behavior": b,
+               "ear": 0.15 if b == "Drowsy" else 0.3, "head_pose": "Forward",
+               "confidence": 0.9, "alert_triggered": b != "Normal"}
+              for i, b in enumerate(behaviors)]
+    r = client.post(f"/sessions/{sid}/events", headers=CAMERA, json={"events": events})
+    assert r.status_code in (200, 201), r.text
+    r = client.post(f"/sessions/{sid}/stop", headers=CAMERA,
+                    json={"termination_reason": "manual_stop",
+                          "ended_at": (start + timedelta(seconds=len(events))).isoformat()})
+    assert r.status_code == 200, r.text
+    return sid
+
+
+# ---------------------------------------------------------------- logins
+
+def test_health_is_open(client):
+    assert client.get("/health").json()["status"] == "ok"
+
+
+@pytest.mark.parametrize("path", ["/drivers", "/sessions", "/events/export", "/live/state",
+                                  "/leaderboard", "/users", "/auth/me", "/health/db"])
+def test_data_needs_a_login(client, path):
+    assert client.get(path).status_code == 401
+
+
+def test_wrong_password_is_refused(client):
+    r = client.post("/auth/login", json={"email": "admin@test.example", "password": "wrong-password"})
+    assert r.status_code == 401
+
+
+def test_me_shows_the_role(client, admin, observer):
+    assert client.get("/auth/me", headers=admin).json()["role"] == "admin"
+    assert client.get("/auth/me", headers=observer).json()["role"] == "observer"
+
+
+def test_observer_reads_but_cannot_change(client, admin, observer):
+    assert client.get("/drivers", headers=observer).status_code == 200
+    assert client.post("/drivers", headers=observer, json={"full_name": "Nope"}).status_code == 403
+    assert client.get("/users", headers=observer).status_code == 403
+
+
+# ---------------------------------------------------------------- camera
+
+def test_camera_endpoints_need_the_camera_key(client, admin):
+    body = {"identity_status": "unknown"}
+    assert client.post("/sessions/start", json=body).status_code == 401
+    assert client.post("/sessions/start", json=body,
+                       headers={"X-Camera-API-Key": "wrong-key"}).status_code == 401
+    # a dashboard login is not a camera
+    assert client.post("/sessions/start", json=body, headers=admin).status_code == 401
+
+
+def test_a_recorded_session_gets_its_events_and_score(client, admin):
+    d = new_driver(client, admin)
+    sid = record_session(client, d["driver_id"], drowsy=10, normal=90)
+    events = client.get(f"/sessions/{sid}/events", headers=admin).json()
+    assert len(events) == 100
+    stats = client.get(f"/drivers/{d['driver_id']}/statistics", headers=admin).json()
+    assert stats["total_sessions"] == 1
+    assert stats["sessions"][0]["score"] == pytest.approx(70.0)      # 10% drowsy x 3
+    assert stats["score"]["mean"] == pytest.approx(70.0)
+
+
+def test_admin_assigns_an_unknown_session(client, admin, observer):
+    d = new_driver(client, admin)
+    sid = record_session(client, None, identity="unknown")
+    assert client.patch(f"/sessions/{sid}/manual-identity", headers=observer,
+                        json={"driver_id": d["driver_id"]}).status_code == 403
+    r = client.patch(f"/sessions/{sid}/manual-identity", headers=admin, json={"driver_id": d["driver_id"]})
+    assert r.status_code == 200, r.text
+    s = client.get(f"/sessions/{sid}", headers=admin).json()
+    assert s["identity_status"] == "manual" and s["driver_id"] == d["driver_id"]
+
+
+def test_face_photos_need_the_drivers_consent(client, admin):
+    d = new_driver(client, admin)
+    r = client.post(f"/drivers/{d['driver_id']}/face-embeddings/photos", headers=admin,
+                    data={"consent": "false"},
+                    files=[("photos", ("face.jpg", b"not really a photo", "image/jpeg"))])
+    assert r.status_code == 422
+    assert "consent" in r.text
+
+
+# ---------------------------------------------------------------- driver logins
+
+@pytest.fixture(scope="module")
+def two_drivers(client, admin):
+    """Driver A (careful, 3 sessions, with a login) and driver B (risky, 3 sessions)."""
+    a = new_driver(client, admin, "Careful Driver")
+    b = new_driver(client, admin, "Risky Driver")
+    a_sessions = [record_session(client, a["driver_id"], drowsy=k, normal=100 - k) for k in (0, 2, 4)]
+    b_sessions = [record_session(client, b["driver_id"], drowsy=10 + k, phone=5, normal=85 - k) for k in (0, 3, 6)]
+    r = client.post("/users", headers=admin, json={"email": "Careful@Drivers.example ",
+                                                    "password": "driver-pass-1", "role": "driver",
+                                                    "driver_id": a["driver_id"]})
+    assert r.status_code == 201, r.text
+    return {"a": a, "b": b, "a_sessions": a_sessions, "b_sessions": b_sessions, "a_user": r.json()}
+
+
+def test_driver_login_is_created_correctly(two_drivers):
+    u = two_drivers["a_user"]
+    assert u["email"] == "careful@drivers.example"          # cleaned
+    assert u["full_name"] == "Careful Driver"               # taken from the driver
+    assert u["driver_name"] == "Careful Driver"
+    assert "password_hash" not in u
+
+
+@pytest.mark.parametrize("body, status", [
+    ({"role": "driver"}, 422),                                         # no driver chosen
+    ({"role": "driver", "driver_id": "same"}, 409),                    # driver already has a login
+    ({"role": "observer", "full_name": "X", "driver_id": "same"}, 422),  # staff linked to a driver
+    ({"role": "observer", "full_name": "X", "password": "short"}, 422),  # password too short
+    ({"role": "observer", "full_name": "X", "email": "admin@test.example"}, 409),  # email taken
+])
+def test_bad_new_logins_are_refused(client, admin, two_drivers, body, status):
+    data = {"email": f"{uuid.uuid4().hex[:8]}@x.example", "password": "long-enough-1"} | body
+    if data.get("driver_id") == "same":
+        data["driver_id"] = two_drivers["a"]["driver_id"]
+    assert client.post("/users", headers=admin, json=data).status_code == status
+
+
+def test_a_driver_sees_only_their_own_data(client, two_drivers):
+    me = login(client, "careful@drivers.example", "driver-pass-1")
+    info = client.get("/auth/me", headers=me).json()
+    assert info["role"] == "driver" and info["driver_id"] == two_drivers["a"]["driver_id"]
+
+    for path in ["/drivers", "/sessions", "/events/export", "/live/state", "/leaderboard",
+                 "/users", "/health/db", f"/drivers/{two_drivers['b']['driver_id']}/statistics",
+                 f"/sessions/{two_drivers['b_sessions'][0]}/events"]:
+        assert client.get(path, headers=me).status_code == 403, path
+
+    assert client.get("/me/driver", headers=me).json()["full_name"] == "Careful Driver"
+    stats = client.get("/me/statistics", headers=me).json()
+    assert stats["driver_id"] == two_drivers["a"]["driver_id"] and stats["total_sessions"] == 3
+    own = two_drivers["a_sessions"][0]
+    assert client.get(f"/me/sessions/{own}/events", headers=me).status_code == 200
+    other = two_drivers["b_sessions"][0]
+    assert client.get(f"/me/sessions/{other}/events", headers=me).status_code == 404
+
+
+def test_leaderboard_and_my_rank(client, observer, two_drivers):
+    board = client.get("/leaderboard", headers=observer).json()
+    ranked = [r["full_name"] for r in board["drivers"] if r["rank"] is not None]
+    assert ranked[:2] == ["Careful Driver", "Risky Driver"]
+    careful = next(r for r in board["drivers"] if r["full_name"] == "Careful Driver")
+    assert careful["rank"] == 1 and careful["scored_sessions"] == 3
+    assert careful["ci_low"] <= careful["mean"] <= careful["ci_high"]
+
+    me = login(client, "careful@drivers.example", "driver-pass-1")
+    mine = client.get("/me/rank", headers=me).json()
+    assert mine["rank"] == 1 and mine["ranked_drivers"] == board["ranked_drivers"]
+    assert "Risky Driver" not in str(mine)                 # no other driver's name
+
+
+def test_staff_cannot_use_the_driver_pages(client, admin):
+    assert client.get("/me/statistics", headers=admin).status_code == 403
+
+
+def test_passwords_can_be_changed_and_reset(client, admin, two_drivers):
+    me = login(client, "careful@drivers.example", "driver-pass-1")
+    bad = client.post("/auth/change-password", headers=me,
+                      json={"current_password": "wrong-one", "new_password": "new-pass-123"})
+    assert bad.status_code == 400
+    ok = client.post("/auth/change-password", headers=me,
+                     json={"current_password": "driver-pass-1", "new_password": "new-pass-123"})
+    assert ok.status_code == 204
+    assert client.post("/auth/login", json={"email": "careful@drivers.example",
+                                            "password": "driver-pass-1"}).status_code == 401
+    uid = two_drivers["a_user"]["user_id"]
+    assert client.post(f"/users/{uid}/password", headers=admin,
+                       json={"new_password": "driver-pass-1"}).status_code == 204
+    login(client, "careful@drivers.example", "driver-pass-1")
+
+
+def test_deactivating_stops_the_login(client, admin, two_drivers):
+    me = login(client, "careful@drivers.example", "driver-pass-1")
+    uid = two_drivers["a_user"]["user_id"]
+    client.patch(f"/users/{uid}", headers=admin, json={"is_active": False})
+    assert client.post("/auth/login", json={"email": "careful@drivers.example",
+                                            "password": "driver-pass-1"}).status_code == 403
+    assert client.get("/me/driver", headers=me).status_code == 401      # old token stops too
+    client.patch(f"/users/{uid}", headers=admin, json={"is_active": True})
+
+    # deactivating the DRIVER blocks their login as well
+    client.delete(f"/drivers/{two_drivers['a']['driver_id']}", headers=admin)
+    assert client.post("/auth/login", json={"email": "careful@drivers.example",
+                                            "password": "driver-pass-1"}).status_code == 403
+    client.put(f"/drivers/{two_drivers['a']['driver_id']}", headers=admin, json={"is_active": True})
+    login(client, "careful@drivers.example", "driver-pass-1")
+
+
+def test_admin_cannot_deactivate_themselves(client, admin):
+    my_id = client.get("/auth/me", headers=admin).json()["user_id"]
+    assert client.patch(f"/users/{my_id}", headers=admin, json={"is_active": False}).status_code == 400

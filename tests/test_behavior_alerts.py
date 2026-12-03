@@ -1,82 +1,168 @@
-import tempfile
-import unittest
-from pathlib import Path
+"""Behavior classifier and alert manager (backend/core/).
 
+The old version of this file tested an older API (update(..., now=...),
+AlertManager.update) and could not run. These tests use the current code.
+Time is controlled with a fake clock, so the tests are fast and exact.
+"""
+
+import pytest
+
+import backend.core.alert_manager as alert_module
+import backend.core.behavior_classifier as classifier_module
 from backend.core.alert_manager import AlertManager
 from backend.core.behavior_classifier import BehaviorClassifier
 
 
-class BehaviorClassifierTests(unittest.TestCase):
-    def setUp(self):
-        self.temp_dir = tempfile.TemporaryDirectory()
-        self.classifier = BehaviorClassifier(
-            log_csv=str(Path(self.temp_dir.name) / "events.csv")
-        )
+class FakeClock:
+    def __init__(self):
+        self.now = 0.0
 
-    def tearDown(self):
-        self.temp_dir.cleanup()
-
-    def test_detects_drowsiness_from_ear_values(self):
-        self.assertEqual(self.classifier.update(0.15, "Forward", now=0)[0], "Normal")
-        state, reason = self.classifier.update(0.15, "Forward", now=1.5)
-
-        self.assertEqual(state, "Drowsy")
-        self.assertIn("Eyes closed", reason)
-
-    def test_detects_object_distraction_from_object_detector_output(self):
-        detections = [
-            {"label": "cell phone", "conf": 0.9, "box": (10, 20, 40, 80)}
-        ]
-        self.assertEqual(
-            self.classifier.update(0.3, "Forward", detections, now=0)[0],
-            "Normal",
-        )
-        state, reason = self.classifier.update(0.3, "Forward", detections, now=1.5)
-
-        self.assertEqual(state, "Distracted")
-        self.assertIn("cell phone", reason)
-
-    def test_missing_face_starts_away_timer(self):
-        self.assertEqual(self.classifier.update(None, None, now=0)[0], "Normal")
-        self.assertEqual(self.classifier.update(None, None, now=2)[0], "Distracted")
-
-    def test_drowsiness_has_priority_over_other_conditions(self):
-        detections = [{"label": "cup", "conf": 0.8, "box": (1, 2, 3, 4)}]
-        self.classifier.update(0.1, "Forward", detections, now=0)
-        state, _ = self.classifier.update(0.1, "Down", detections, now=2)
-
-        self.assertEqual(state, "Drowsy")
-
-    def test_config_uses_behavior_classifier_section(self):
-        classifier = BehaviorClassifier.from_config(
-            {
-                "behavior_classifier": {
-                    "ear_threshold": 0.2,
-                    "drowsy_seconds": 1.0,
-                    "away_seconds": 3.0,
-                    "object_use_seconds": 2.0,
-                    "log_csv": str(Path(self.temp_dir.name) / "configured.csv"),
-                }
-            }
-        )
-
-        self.assertEqual(classifier.ear_threshold, 0.2)
-        self.assertEqual(classifier.away_seconds, 3.0)
-        self.assertTrue(Path(classifier.log_csv).is_file())
+    def __call__(self):
+        return self.now
 
 
-class AlertManagerTests(unittest.TestCase):
-    def test_alert_manager_accepts_classifier_tuple_and_enforces_cooldown(self):
-        manager = AlertManager({"enable_visual": False})
-        played = []
-        manager._play_sound = lambda behavior: played.append(behavior) or True
-        state = ("Drowsy", "Eyes closed (1.5s)")
-
-        self.assertTrue(manager.update(state, now=0)["alert_on"])
-        self.assertFalse(manager.update(state, now=1)["sound_played"])
-        self.assertTrue(manager.update(state, now=5)["sound_played"])
-        self.assertEqual(played, ["Drowsy", "Drowsy"])
+@pytest.fixture
+def clock(monkeypatch):
+    c = FakeClock()
+    monkeypatch.setattr(classifier_module.time, "monotonic", c)
+    return c
 
 
-if __name__ == "__main__":
-    unittest.main()
+def ear(closed_seconds=0.0, drowsy=False):
+    """What EarTracker.update() returns, reduced to what the classifier reads."""
+    return {"closed_duration": closed_seconds, "drowsy": drowsy}
+
+
+OPEN = ear()
+
+
+def obj(label, conf=0.8, box=(100, 100, 150, 150)):
+    return {"label": label, "conf": conf, "box": box}
+
+
+def run(classifier, clock, seconds, step=0.1, ear_state=OPEN, head="Forward", detections=(), regions=None):
+    """Feed the same input for 'seconds' and return the last result."""
+    result = None
+    end = clock.now + seconds
+    while clock.now < end - 1e-9:
+        clock.now = round(clock.now + step, 6)
+        result = classifier.update(ear_state, head, list(detections), regions)
+    return result
+
+
+# ---------------------------------------------------------------- classifier
+
+def test_attentive_driver_is_normal(clock):
+    c = BehaviorClassifier()
+    state, reason = run(c, clock, 3)
+    assert (state, reason) == ("Normal", "Attentive")
+    assert c.behavior == "Normal" and c.confidence == pytest.approx(1.0)
+
+
+def test_drowsy_when_ear_tracker_says_so(clock):
+    c = BehaviorClassifier()
+    state, reason = c.update(ear(1.6, drowsy=True), "Forward", [])
+    assert state == "Drowsy" and c.behavior == "Drowsy"
+    assert "Eyes closed" in reason
+    assert 0.5 <= c.confidence <= 1.0
+
+
+def test_drowsiness_has_priority_over_phone_and_head(clock):
+    c = BehaviorClassifier()
+    run(c, clock, 2, head="Side", detections=[obj("cell phone")])
+    state, _ = c.update(ear(2.0, drowsy=True), "Side", [obj("cell phone")])
+    assert state == "Drowsy" and c.behavior == "Drowsy"
+
+
+def test_head_turned_away_long_enough_is_distracted(clock):
+    c = BehaviorClassifier(away_seconds=2.0)
+    assert run(c, clock, 1.5, head="Side")[0] == "Normal"
+    state, reason = run(c, clock, 1.0, head="Side")
+    assert state == "Distracted" and c.behavior == "Distracted"
+    assert "Head Side" in reason
+
+
+def test_missing_face_counts_as_away(clock):
+    c = BehaviorClassifier(away_seconds=2.0)
+    state, reason = run(c, clock, 2.5, head=None)
+    assert state == "Distracted" and "Face missing" in reason
+
+
+@pytest.mark.parametrize("label, behavior", [
+    ("cell phone", "Using Phone"),
+    ("cup", "Drinking"),
+    ("bottle", "Drinking"),
+    ("sandwich", "Eating"),
+])
+def test_objects_held_long_enough_give_the_right_behavior(clock, label, behavior):
+    c = BehaviorClassifier(object_use_seconds=1.5)
+    assert run(c, clock, 1.0, detections=[obj(label, conf=0.7)])[0] == "Normal"
+    state, reason = run(c, clock, 1.0, detections=[obj(label, conf=0.7)])
+    assert state == "Distracted"
+    assert c.behavior == behavior
+    assert c.confidence == pytest.approx(0.7)          # the YOLO confidence
+    assert label in reason
+
+
+def test_phone_wins_over_food_and_drink(clock):
+    c = BehaviorClassifier()
+    run(c, clock, 2, detections=[obj("cup", 0.9), obj("cell phone", 0.6)])
+    assert c.behavior == "Using Phone"
+
+
+def test_more_confident_of_food_and_drink_wins(clock):
+    c = BehaviorClassifier()
+    run(c, clock, 2, detections=[obj("cup", 0.5), obj("banana", 0.9)])
+    assert c.behavior == "Eating"
+
+
+def test_one_missed_yolo_frame_does_not_reset_the_object_timer(clock):
+    c = BehaviorClassifier(object_use_seconds=1.5, grace_seconds=0.5)
+    run(c, clock, 1.0, detections=[obj("cell phone")])
+    run(c, clock, 0.2, detections=[])                     # YOLO missed it briefly
+    run(c, clock, 0.5, detections=[obj("cell phone")])
+    assert c.behavior == "Using Phone"
+
+
+def test_object_far_from_the_driver_is_ignored(clock):
+    c = BehaviorClassifier()
+    regions = {"mouth": (90, 90, 160, 160), "face": (50, 20, 250, 250)}
+    bottle_on_dashboard = obj("bottle", box=(500, 400, 560, 470))
+    run(c, clock, 3, detections=[bottle_on_dashboard], regions=regions)
+    assert c.behavior == "Normal"
+    run(c, clock, 3, detections=[obj("bottle", box=(110, 110, 150, 150))], regions=regions)
+    assert c.behavior == "Drinking"
+
+
+# ---------------------------------------------------------------- alerts
+
+@pytest.fixture
+def beeps(monkeypatch):
+    played = []
+    monkeypatch.setattr(alert_module.winsound, "Beep", lambda f, d: played.append(f), raising=False)
+    monkeypatch.setattr(alert_module.time, "sleep", lambda s: None)
+    return played
+
+
+def test_normal_state_never_alerts(beeps):
+    assert AlertManager().trigger("Normal") is False
+    assert beeps == []
+
+
+def test_alert_sounds_and_respects_the_cooldown(monkeypatch, beeps):
+    clock = FakeClock()
+    monkeypatch.setattr(alert_module.time, "monotonic", clock)
+    m = AlertManager(cooldown_seconds=3.0)
+    clock.now = 10.0
+    assert m.trigger("Drowsy") is True
+    assert beeps == [2500, 2500, 2500]          # 3 urgent high beeps
+    clock.now = 11.0
+    assert m.trigger("Drowsy") is False         # still in the cooldown
+    clock.now = 13.5
+    assert m.trigger("Distracted") is True
+    assert beeps[3:] == [1500, 1500]            # 2 warning beeps
+
+
+def test_sound_can_be_turned_off(beeps):
+    assert AlertManager(sound_enabled=False).trigger("Drowsy") is True
+    assert beeps == []

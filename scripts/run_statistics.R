@@ -5,6 +5,11 @@
 # Data: from the database through FastAPI if uvicorn is running, otherwise from
 # the CSV files in data/sessions. Force one with DMS_DATA_SOURCE=api or =csv.
 #
+# The database needs a login (admin or observer). From the terminal the script
+# asks for your email and password; or set them first (PowerShell):
+#     $env:DMS_EMAIL = "you@example.com"; $env:DMS_PASSWORD = "your password"
+# From the dashboard's Statistics tab, your dashboard login is used automatically.
+#
 # Turns each "Expected Analysis" item from the project brief into a tested claim
 # and saves the tables to analysis/output/stats_*.csv, a plain-English summary
 # to analysis/output/statistics_summary.txt, and two box plots.
@@ -24,9 +29,12 @@ source("frontend/utils/data_loader.R")
 source("frontend/R/api.R")
 source("frontend/R/data_source.R")
 
-# Sessions S01-S04 were recorded before Eating/Drinking detection existed, so
+api_script_login()      # frontend/R/api.R: needed for the database (skipped inside the dashboard)
+
+# CSV sessions S01-S04 were recorded before Eating/Drinking detection existed, so
 # including them would compare code versions rather than drivers.
-EXCLUDE_SESSIONS <- c("S01", "S02", "S03", "S04")
+# (Only for the CSV files: in the database, S01-S04 are new sessions.)
+EXCLUDE_CSV_SESSIONS <- c("S01", "S02", "S03", "S04")
 ALPHA <- 0.05
 OUT <- "analysis/output"
 dir.create(OUT, recursive = TRUE, showWarnings = FALSE)
@@ -34,6 +42,7 @@ set.seed(42)   # for the Monte Carlo p-values
 
 raw_df <- load_dms_data(sessions_dir = "data/sessions")
 DATA_SOURCE <- attr(raw_df, "source")
+EXCLUDE_SESSIONS <- if (DATA_SOURCE == "csv") EXCLUDE_CSV_SESSIONS else character()
 all_df <- add_derived(raw_df)
 df <- all_df %>% filter(!Session_ID %in% EXCLUDE_SESSIONS)
 BEHAVIOR_LEVELS_ALL <- c("Normal", "Drowsy", "Distracted", "Using Phone", "Eating", "Drinking")
@@ -50,7 +59,10 @@ say <- function(...) {
   cat(line, "\n")
 }
 fmt_p <- function(p) ifelse(p < 0.001, "< 0.001", sprintf("= %.3f", p))
-verdict <- function(p, yes, no) if (p < ALPHA) yes else no
+verdict <- function(p, yes, no) {
+  if (length(p) == 0 || is.na(p)) return("-> Could not be tested: not enough varied data.")
+  if (p < ALPHA) yes else no
+}
 save_csv <- function(x, name) write.csv(x, file.path(OUT, name), row.names = FALSE)
 
 cramers_v <- function(tab) {
@@ -76,7 +88,7 @@ say("Generated: ", format(Sys.time(), "%Y-%m-%d %H:%M"))
 say("Data source: ", ifelse(DATA_SOURCE == "database", "database (Neon, through FastAPI)",
                             "CSV files in data/sessions"))
 say("Sessions analysed: ", paste(sort(unique(df$Session_ID)), collapse = ", "),
-    "  (excluded: ", paste(EXCLUDE_SESSIONS, collapse = ", "), ")")
+    if (length(EXCLUDE_SESSIONS)) paste0("  (excluded: ", paste(EXCLUDE_SESSIONS, collapse = ", "), ")") else "")
 say("Rows: ", nrow(df), "   Episodes: ", nrow(episodes),
     "   Risky episodes: ", nrow(risky_ep), "   Significance level: ", ALPHA)
 
@@ -144,10 +156,15 @@ save_csv(sess, "stats_2_session_summary.csv")
 #    H0: every session has the same rate of risky events per minute
 # =============================================================================
 say("\n3. RATE OF RISKY EVENTS PER SESSION (Poisson GLM)")
+# A session with a single row has length 0 minutes, so it has no rate: left out
+sess_rate <- sess %>% filter(Minutes > 0)
+if (nrow(sess_rate) < nrow(sess))
+  say("   Left out (too short to have a rate): ",
+      paste(sess$Session_ID[sess$Minutes <= 0], collapse = ", "))
 pois_full <- glm(Risky_Episodes ~ Session_ID + offset(log(Minutes)),
-                 family = poisson, data = sess)
+                 family = poisson, data = sess_rate)
 pois_null <- glm(Risky_Episodes ~ 1 + offset(log(Minutes)),
-                 family = poisson, data = sess)
+                 family = poisson, data = sess_rate)
 lrt <- anova(pois_null, pois_full, test = "LRT")
 p_lrt <- lrt$`Pr(>Chi)`[2]
 overall_rate <- exp(coef(pois_null)[1])
@@ -307,6 +324,66 @@ ggsave(file.path(OUT, "stats_ear_boxplot.png"),
        width = 7, height = 5, dpi = 150)
 
 # =============================================================================
+# 8. Do the drivers differ? (driving scores, database only)
+#    Session score 0-100 = 100 x (1 - weighted share of risky behavior), see
+#    backend/app/scoring.py. Unit = one session, so the observations are
+#    independent sessions (not correlated rows).
+# =============================================================================
+say("\n8. DRIVER COMPARISON (driving score per session)")
+lb <- if (DATA_SOURCE == "database") tryCatch(api_leaderboard(), error = function(e) NULL) else NULL
+if (is.null(lb)) {
+  say("   Skipped: needs the database (the CSV files have no drivers).")
+} else {
+  drivers_tab <- lb$drivers
+  save_csv(drivers_tab, "stats_driver_scores.csv")
+  for (i in seq_len(nrow(drivers_tab))) {
+    d <- drivers_tab[i, ]
+    say(sprintf("   %-20s %s  score %s  95%% CI %s  (%d scored sessions)",
+                d$full_name,
+                if (is.na(d$rank)) "not ranked" else sprintf("rank #%d   ", d$rank),
+                if (is.na(d$mean)) "-" else sprintf("%.1f", d$mean),
+                if (is.na(d$ci_low)) "-" else sprintf("%.1f-%.1f", d$ci_low, d$ci_high),
+                d$scored_sessions))
+  }
+  sc <- lb$scores
+  keep <- names(which(table(sc$driver) >= 2))
+  sc <- sc[sc$driver %in% keep, , drop = FALSE]
+  if (length(keep) < 2) {
+    say("   Tests skipped: at least 2 drivers with 2 or more scored sessions are needed.")
+  } else {
+    sc$driver <- factor(sc$driver)
+    kw <- kruskal.test(score ~ driver, data = sc)
+    say(sprintf("   Kruskal-Wallis: H = %.2f, df = %d, p %s, epsilon-squared = %.2f",
+                kw$statistic, kw$parameter, fmt_p(kw$p.value), epsilon_sq(kw, nrow(sc))))
+    welch <- tryCatch(oneway.test(score ~ driver, data = sc, var.equal = FALSE), error = function(e) NULL)
+    if (!is.null(welch)) say(sprintf("   Welch ANOVA: F = %.2f, p %s", welch$statistic, fmt_p(welch$p.value)))
+    say("   ", verdict(kw$p.value,
+                       "-> The drivers' scores differ more than chance would explain.",
+                       "-> No significant difference between drivers (more sessions per driver would help)."))
+    if (nlevels(sc$driver) >= 3) {
+      pw <- suppressWarnings(pairwise.wilcox.test(sc$score, sc$driver, p.adjust.method = "holm", exact = FALSE))
+      m <- pw$p.value
+      idx <- which(!is.na(m), arr.ind = TRUE)
+      pairs <- data.frame(driver_a = rownames(m)[idx[, 1]], driver_b = colnames(m)[idx[, 2]],
+                          p_holm = m[idx], stringsAsFactors = FALSE)
+      save_csv(pairs, "stats_driver_pairwise.csv")
+      for (k in seq_len(nrow(pairs)))
+        say(sprintf("   %s vs %s: Holm-adjusted p %s", pairs$driver_a[k], pairs$driver_b[k], fmt_p(pairs$p_holm[k])))
+    }
+    ggsave(file.path(OUT, "stats_driver_scores_boxplot.png"),
+           ggplot(sc, aes(driver, score)) +
+             geom_boxplot(fill = "#e3f2fd", outlier.shape = NA) +
+             geom_jitter(width = 0.12, height = 0, alpha = 0.7) +
+             coord_cartesian(ylim = c(0, 100)) +
+             labs(title = "Driving score per session, by driver",
+                  subtitle = sprintf("Kruskal-Wallis p %s", fmt_p(kw$p.value)),
+                  x = NULL, y = "Session score (0-100)") +
+             theme_minimal(),
+           width = 7, height = 5, dpi = 150)
+  }
+}
+
+# =============================================================================
 say("\nLIMITATIONS")
 say("- Rows are logged about once per second, so consecutive rows are correlated;",
     " row-level tests (5, 6, 7) treat them as independent and p-values may be optimistic.")
@@ -316,6 +393,8 @@ say("- The classifier output flickers (median episode = 1 s), which splits one r
 say("- Normal confidence measures 'distance from triggering a rule', while the other behaviors use",
     " rule strength or YOLO confidence, so confidence values are not on exactly the same scale.")
 say("- Labels are the system's predictions, not verified ground truth.")
+say("- Driving-score weights (drowsy 3, phone 2, distracted 1.5, eating/drinking 1) are a design",
+    " choice, not estimated from crash data; with few sessions per driver the driver tests are weak.")
 
 writeLines(summary_lines, file.path(OUT, "statistics_summary.txt"))
 cat("\nSaved tables, plots and statistics_summary.txt to", OUT, "\n")
