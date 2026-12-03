@@ -18,6 +18,70 @@ api_base_url <- function() {
   Sys.getenv("DMS_API_URL", unset = "http://127.0.0.1:8000")
 }
 
+# ---------------------------------------------------------------------------
+# Login token (JWT)
+# ---------------------------------------------------------------------------
+# Every API request (except /health and /auth/login) needs the logged-in user's
+# token. Inside the Shiny dashboard, each browser tab keeps ITS OWN token in
+# session$userData, so two people logged in at the same time never share a login.
+# Outside Shiny (e.g. run_statistics.R), the DMS_API_TOKEN environment variable is used.
+
+api_set_token <- function(token, session = shiny::getDefaultReactiveDomain()) {
+  if (!is.null(session)) {
+    session$userData$api_token <- token
+  } else {
+    Sys.setenv(DMS_API_TOKEN = if (is.null(token)) "" else token)
+  }
+  invisible(TRUE)
+}
+
+api_get_token <- function(session = shiny::getDefaultReactiveDomain()) {
+  if (!is.null(session) && !is.null(session$userData$api_token)) {
+    return(session$userData$api_token)
+  }
+  token <- Sys.getenv("DMS_API_TOKEN", "")
+  if (nzchar(token)) token else NULL
+}
+
+api_clear_token <- function(session = shiny::getDefaultReactiveDomain()) {
+  api_set_token(NULL, session)
+}
+
+# Adds "Authorization: Bearer <token>" when someone is logged in
+api_authorize <- function(req) {
+  token <- api_get_token()
+  if (is.null(token)) req else req_auth_bearer_token(req, token)
+}
+
+# Errors with status 401 (not logged in / token expired) get their own class,
+# so the dashboard can catch them and show the login page again:
+#   tryCatch(api_get("drivers"), api_unauthorized = function(e) ...)
+api_stop <- function(status, message) {
+  cls <- if (status == 401) "api_unauthorized" else if (status == 403) "api_forbidden" else "api_error"
+  stop(structure(class = c(cls, "error", "condition"),
+                 list(message = message, call = NULL, status = status)))
+}
+
+# POST /auth/login -> the token (does not store it; call api_set_token() for that)
+api_login <- function(email, password) {
+  req <- request(api_base_url()) |>
+    req_url_path_append("auth", "login") |>
+    req_body_json(list(email = email, password = password), auto_unbox = TRUE) |>
+    req_timeout(10) |>
+    req_error(is_error = function(resp) FALSE)
+  resp <- tryCatch(req_perform(req), error = function(e) {
+    stop("Cannot reach the API at ", api_base_url(), ". Is uvicorn running?", call. = FALSE)
+  })
+  body <- resp_body_json(resp)
+  if (resp_status(resp) >= 400) api_stop(resp_status(resp), api_error_text(body))
+  body$access_token
+}
+
+# GET /auth/me -> the logged-in user: user_id, full_name, email, role ("admin"/"observer")
+api_me <- function() {
+  api_get("auth/me")
+}
+
 # Sends GET <base>/<path> and returns the JSON answer as an R list.
 # Stops with a clear message if the API is off or answers with an error.
 api_get <- function(path, query = list(), timeout_seconds = 5) {
@@ -25,6 +89,7 @@ api_get <- function(path, query = list(), timeout_seconds = 5) {
     req_url_path_append(path) |>
     req_url_query(!!!query) |>
     req_timeout(timeout_seconds) |>
+    api_authorize() |>
     req_error(is_error = function(resp) FALSE)   # we check the status ourselves
 
   resp <- tryCatch(
@@ -37,8 +102,8 @@ api_get <- function(path, query = list(), timeout_seconds = 5) {
 
   body <- resp_body_json(resp, simplifyVector = TRUE)
   if (resp_status(resp) >= 400) {
-    detail <- if (!is.null(body$detail)) body$detail else "unknown error"
-    stop("API error ", resp_status(resp), " on /", path, ": ", detail, call. = FALSE)
+    detail <- if (!is.null(body$detail)) paste(unlist(body$detail), collapse = " ") else "unknown error"
+    api_stop(resp_status(resp), paste0("API error ", resp_status(resp), " on /", path, ": ", detail))
   }
   body
 }
@@ -79,12 +144,13 @@ api_driver_statistics <- function(driver_id) {
   req <- request(api_base_url()) |>
     req_url_path_append("drivers", driver_id, "statistics") |>
     req_timeout(10) |>
+    api_authorize() |>
     req_error(is_error = function(resp) FALSE)
   resp <- tryCatch(req_perform(req), error = function(e) {
     stop("Cannot reach the API at ", api_base_url(), ". Is uvicorn running?", call. = FALSE)
   })
   body <- resp_body_json(resp, simplifyVector = FALSE)
-  if (resp_status(resp) >= 400) stop("API error ", resp_status(resp), ": ", body$detail, call. = FALSE)
+  if (resp_status(resp) >= 400) api_stop(resp_status(resp), paste0("API error ", resp_status(resp), ": ", body$detail))
 
   behaviors <- c("Normal", "Drowsy", "Distracted", "Using Phone", "Eating", "Drinking")
   rows <- lapply(body$sessions, function(s) {
@@ -155,6 +221,7 @@ api_send <- function(method, path, body = NULL, timeout_seconds = 10) {
     req_url_path_append(path) |>
     req_method(method) |>
     req_timeout(timeout_seconds) |>
+    api_authorize() |>
     req_error(is_error = function(resp) FALSE)
   if (!is.null(body)) req <- req_body_json(req, body, auto_unbox = TRUE, null = "null")
 
@@ -162,7 +229,7 @@ api_send <- function(method, path, body = NULL, timeout_seconds = 10) {
     stop("Cannot reach the API at ", api_base_url(), ". Is uvicorn running?", call. = FALSE)
   })
   out <- resp_body_json(resp, simplifyVector = TRUE)
-  if (resp_status(resp) >= 400) stop(api_error_text(resp_body_json(resp)), call. = FALSE)
+  if (resp_status(resp) >= 400) api_stop(resp_status(resp), api_error_text(resp_body_json(resp)))
   out
 }
 
@@ -213,4 +280,9 @@ api_list_sessions <- function(identity_status = NULL, driver_id = NULL) {
   res <- as.data.frame(res, stringsAsFactors = FALSE)
   res$started_at <- parse_api_time(res$started_at)
   res
+}
+# Admin: give an "unknown" session to a driver (identity becomes "manual")
+api_assign_session_driver <- function(session_id, driver_id) {
+  api_send("PATCH", paste0("sessions/", session_id, "/manual-identity"),
+           list(driver_id = driver_id))
 }

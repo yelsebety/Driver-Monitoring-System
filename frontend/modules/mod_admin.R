@@ -5,7 +5,8 @@
 #   - edit a driver's name / email
 #   - deactivate or re-activate a driver (their sessions are always kept)
 #   - see and remove a driver's face samples (only dates are shown, never face data)
-#   - list of "unknown driver" sessions
+#   - list of "unknown driver" sessions, and assign one to a driver by hand
+#     (the session's identity becomes "manual"; Admin only)
 #
 # Face samples themselves are captured with the camera (Yassin's recognition
 # tools), not from this page: a browser page cannot use the laptop camera
@@ -42,8 +43,15 @@ admin_ui <- function(id) {
     hr(),
     h4("Sessions with an unknown driver"),
     helpText("The face was not recognized (or no driver was chosen), so these sessions",
-             "belong to no driver and are not in anyone's history or statistics."),
-    DTOutput(ns("unknown_table"))
+             "belong to no driver and are not in anyone's history or statistics.",
+             "If you know who drove, click the session, choose the driver and assign it."),
+    DTOutput(ns("unknown_table")),
+    fluidRow(
+      column(4, selectInput(ns("assign_driver"), "Driver who drove this session",
+                            choices = NULL)),
+      column(4, br(), actionButton(ns("assign"), "Assign session to driver",
+                                   class = "btn-primary"))
+    )
   )
 }
 
@@ -249,11 +257,15 @@ admin_server <- function(id) {
     })
 
     # ---------- unknown-driver sessions ----------
-    output$unknown_table <- renderDT({
+    unknown_sessions <- reactive({
       input$refresh
       changed()
       req(api_up())
-      u <- tryCatch(api_list_sessions(identity_status = "unknown"), error = function(e) NULL)
+      tryCatch(api_list_sessions(identity_status = "unknown"), error = function(e) NULL)
+    })
+
+    output$unknown_table <- renderDT({
+      u <- unknown_sessions()
       validate(need(!is.null(u), "No unknown-driver sessions."))
       datatable(data.frame(
         Session = u$session_code,
@@ -263,7 +275,49 @@ admin_server <- function(id) {
         Status = u$status,
         `End reason` = ifelse(is.na(u$termination_reason), "", u$termination_reason),
         check.names = FALSE
-      ), rownames = FALSE, options = list(pageLength = 10))
+      ), rownames = FALSE, selection = "single", options = list(pageLength = 10))
+    })
+
+    # Only active drivers can be chosen
+    observe({
+      d <- drivers()
+      req(d)
+      active <- d[d$is_active, , drop = FALSE]
+      updateSelectInput(session, "assign_driver",
+                        choices = setNames(active$driver_id, active$full_name))
+    })
+
+    observeEvent(input$assign, {
+      u <- unknown_sessions()
+      row <- input$unknown_table_rows_selected
+      if (is.null(u) || is.null(row)) {
+        showNotification("Click an unknown session in the table first.", type = "warning")
+        return()
+      }
+      if (!isTruthy(input$assign_driver)) {
+        showNotification("Choose a driver first.", type = "warning")
+        return()
+      }
+      d <- drivers()
+      name <- d$full_name[d$driver_id == input$assign_driver]
+      showModal(modalDialog(
+        title = paste0("Assign session ", u$session_code[row], " to ", name, "?"),
+        "The session will move into this driver's history and statistics,",
+        "marked as 'manual' (assigned by an admin, not by face recognition).",
+        footer = tagList(modalButton("Cancel"),
+                         actionButton(ns("confirm_assign"), "Assign", class = "btn-primary"))
+      ))
+    })
+    observeEvent(input$confirm_assign, {
+      u <- unknown_sessions()
+      row <- input$unknown_table_rows_selected
+      req(u, row, input$assign_driver)
+      removeModal()
+      tryCatch({
+        api_assign_session_driver(u$session_id[row], input$assign_driver)
+        showNotification(paste("Session", u$session_code[row], "assigned."), type = "message")
+        bump()
+      }, error = notify_error)
     })
   })
 }
