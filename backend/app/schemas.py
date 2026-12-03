@@ -112,10 +112,10 @@ class SessionStart(BaseModel):
     started_at: AwareDatetime | None = Field(
         default=None, description="Leave empty to use the server's current time")
     session_code: str | None = Field(
-        default=None, pattern=r"^S\d{2,}$", examples=["S22"],
-        description="Optional: the camera program sends the code of its CSV file "
-                    "(e.g. S22) so the database and the CSV match. "
-                    "Leave empty to get the next free code.")
+        default=None, pattern=r"^S\d{2,4}$", examples=["S22"],
+        description="Leave EMPTY: the database gives the next code (S36, S37, ...) "
+                    "and the camera names its CSV backup after it. Only the CSV "
+                    "import script sends a code (the old file's code, if still free).")
 
 
 class SessionStop(BaseModel):

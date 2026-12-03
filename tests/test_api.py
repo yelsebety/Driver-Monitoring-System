@@ -292,3 +292,31 @@ def test_deactivating_stops_the_login(client, admin, two_drivers):
 def test_admin_cannot_deactivate_themselves(client, admin):
     my_id = client.get("/auth/me", headers=admin).json()["user_id"]
     assert client.patch(f"/users/{my_id}", headers=admin, json={"is_active": False}).status_code == 400
+
+# ---------------------------------------------------------------- session codes
+
+def start_unknown(client, code=None):
+    body = {"identity_status": "unknown"}
+    if code:
+        body["session_code"] = code
+    return client.post("/sessions/start", headers=CAMERA, json=body)
+
+
+def test_session_codes_count_up_one_by_one(client):
+    a = start_unknown(client).json()["session_code"]
+    b = start_unknown(client).json()["session_code"]
+    assert a.startswith("S") and b.startswith("S")
+    assert int(b[1:]) == int(a[1:]) + 1
+
+
+@pytest.mark.parametrize("code", ["S89926518", "S1", "X12", "S12a"])
+def test_odd_session_codes_are_refused(client, code):
+    assert start_unknown(client, code).status_code == 422
+
+
+def test_codes_taken_by_the_csv_import_are_skipped(client):
+    last = int(start_unknown(client).json()["session_code"][1:])
+    imported = f"S{last + 1:02d}"                        # an old CSV file takes the next number
+    assert start_unknown(client, imported).json()["session_code"] == imported
+    assert start_unknown(client, imported).status_code == 409
+    assert start_unknown(client).json()["session_code"] == f"S{last + 2:02d}"

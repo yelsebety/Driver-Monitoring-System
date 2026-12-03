@@ -1,2 +1,2 @@
 "Term","Odds_Ratio","CI_low","CI_high","p_value","First_half_risky_pct","Second_half_risky_pct","Halves_chi2_p"
-"Minutes",1.418,0.894,2.251,0.138,37.1,43.1,0.17
+"Minutes",1.332,0.862,2.056,0.196,33.4,38.3,0.22

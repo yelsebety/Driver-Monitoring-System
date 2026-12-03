@@ -49,15 +49,30 @@ class CsvLogger:
     def __init__(
         self,
         sessions_dir="data/sessions",
-        interval_seconds=1.0
+        interval_seconds=1.0,
+        session_id=None,
     ):
+        """session_id: the code the database gave this session (e.g. S36),
+        so the CSV backup has the same name. None = next free local number
+        (used when the database cannot be reached)."""
 
         self.dir = PROJECT_ROOT / sessions_dir
         self.dir.mkdir(parents=True, exist_ok=True)
 
-        self.session_id = next_session_id(self.dir)
+        self.session_id = session_id or next_session_id(self.dir)
 
         self.path = self.dir / f"{self.session_id}_events.csv"
+
+        # Never overwrite an older local file with the same name
+        # (e.g. copied from another laptop): keep it as ..._old.csv
+        if self.path.exists() and self.path.stat().st_size > 0:
+            old = self.dir / f"{self.session_id}_events_old.csv"
+            n = 2
+            while old.exists():
+                old = self.dir / f"{self.session_id}_events_old{n}.csv"
+                n += 1
+            self.path.rename(old)
+            print(f"[CSV] Kept an older {self.path.name} as {old.name}")
 
         self.interval = interval_seconds
 

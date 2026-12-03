@@ -18,7 +18,6 @@ These endpoints require an authenticated Admin or Observer.
 A driver sees their own sessions through the /me endpoints (routers/me.py).
 """
 
-import re
 import uuid
 from datetime import datetime, timezone
 
@@ -28,7 +27,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from backend.app.database import get_db
-from backend.app.models import BehaviorEvent, Driver, MonitoringSession
+from backend.app.models import BehaviorEvent, Driver, MonitoringSession, session_code_seq
 from backend.app.scoring import session_score, summarize
 from backend.app.schemas import (
     DriverStatistics,
@@ -65,18 +64,17 @@ def _get_session_or_404(
 
 
 def _next_session_code(db: Session) -> str:
-    """Continues the CSV numbering: S01, S02 ... S21 -> the next one is S22."""
-    codes = db.execute(
-        select(MonitoringSession.session_code)
-    ).scalars().all()
-
-    numbers = [
-        int(m.group(1))
-        for c in codes
-        if (m := re.fullmatch(r"S(\d+)", c))
-    ]
-
-    return f"S{(max(numbers, default=0) + 1):02d}"
+    """The next code from the database counter: S36, S37, ... (never repeats).
+    Codes already taken (e.g. by the CSV import) are skipped."""
+    while True:
+        number = db.execute(select(session_code_seq.next_value())).scalar_one()
+        code = f"S{number:02d}"
+        taken = db.execute(
+            select(MonitoringSession.session_id)
+            .where(MonitoringSession.session_code == code)
+        ).first()
+        if not taken:
+            return code
 
 
 # ---------------------------------------------------------------------------

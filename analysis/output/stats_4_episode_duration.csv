@@ -1,6 +1,6 @@
 "Behavior","Episodes","Mean_s","SD_s","Median_s","Q1_s","Q3_s","Max_s"
-"Drowsy",28,5.64,8.6,2,0,6.75,35
-"Distracted",15,2.53,2.7,1,1,3.5,11
-"Using Phone",4,4,2.16,4.5,3.25,5.25,6
+"Drowsy",29,5.59,8.45,2,0,6,35
+"Distracted",16,2.5,2.61,1.5,1,3.25,11
+"Using Phone",5,4,1.87,4,4,5,6
 "Eating",4,1.5,3,0,0,1.5,6
 "Drinking",1,4,NA,4,4,4,4

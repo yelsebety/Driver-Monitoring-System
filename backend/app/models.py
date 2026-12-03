@@ -12,6 +12,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    Sequence,
     String,
     Text,
     func,
@@ -127,6 +128,12 @@ class FaceEmbedding(Base):
 # ---------------------------------------------------------
 # 3. SESSIONS
 # ---------------------------------------------------------
+# Session codes (S01, S02, ...) are numbered by this database counter, so every
+# camera gets the next number, even two cameras at the same moment.
+# Created by migration 3a7c9e5d2b10; declared here so tests can create it too.
+session_code_seq = Sequence("session_code_seq", metadata=Base.metadata)
+
+
 class MonitoringSession(Base):
     __tablename__ = "sessions"
 

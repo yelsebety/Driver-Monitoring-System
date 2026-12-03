@@ -1,4 +1,3 @@
-
 import argparse
 import time
 
@@ -156,11 +155,6 @@ def main():
 
             print("\n[SESSION] Starting new monitoring session...")
 
-            logger = CsvLogger(
-                log_cfg["sessions_dir"],
-                log_cfg["interval_seconds"]
-            )
-
             api = ApiLogger(
                 api_cfg.get("url", "http://127.0.0.1:8000"),
                 batch_seconds=api_cfg.get("batch_seconds", 3.0),
@@ -201,13 +195,22 @@ def main():
                 )
 
             # ---------------------------------------------
-            # CREATE DATABASE SESSION
+            # CREATE DATABASE SESSION, THEN THE CSV BACKUP
+            # The database gives the session code (S36, S37, ...) and
+            # the CSV backup gets the same name. Without the database,
+            # the CSV takes the next free local number as before.
             # ---------------------------------------------
 
             api.start(
-                session_code=logger.session_id,
+                session_code=None,
                 identity_status=identity_status,
                 driver_id=driver_id,
+            )
+
+            logger = CsvLogger(
+                log_cfg["sessions_dir"],
+                log_cfg["interval_seconds"],
+                session_id=api.session_code if api.online else None,
             )
 
             print(
