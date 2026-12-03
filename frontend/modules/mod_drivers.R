@@ -74,10 +74,13 @@ driver_dashboard_ui <- function(id) {
 drivers_server <- function(id, parent_session, tabs_id = "main_tabs") {
   moduleServer(id, function(input, output, session) {
 
-    api_up <- reactive({
+    # Check the API every 10 s. api_up only changes when the API goes up or down,
+    # so the tables and the selected driver are NOT reloaded every 10 s.
+    api_up <- reactiveVal(api_is_up())
+    observe({
       invalidateLater(10000)
       input$refresh
-      api_is_up()
+      api_up(api_is_up())
     })
 
     output$api_status <- renderUI({

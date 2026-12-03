@@ -72,6 +72,9 @@ api_login <- function(email, password) {
   resp <- tryCatch(req_perform(req), error = function(e) {
     stop("Cannot reach the API at ", api_base_url(), ". Is uvicorn running?", call. = FALSE)
   })
+  if (!grepl("json", resp_content_type(resp)))   # e.g. a crash: plain "Internal Server Error"
+    api_stop(resp_status(resp), paste0("The server had an error (", resp_status(resp),
+                                       "). Look at the uvicorn terminal for the details."))
   body <- resp_body_json(resp)
   if (resp_status(resp) >= 400) api_stop(resp_status(resp), api_error_text(body))
   body$access_token
@@ -285,4 +288,26 @@ api_list_sessions <- function(identity_status = NULL, driver_id = NULL) {
 api_assign_session_driver <- function(session_id, driver_id) {
   api_send("PATCH", paste0("sessions/", session_id, "/manual-identity"),
            list(driver_id = driver_id))
+}
+# Admin: enroll a driver's face from photos.
+# paths = files on this computer; names = their original file names.
+# The server checks each photo (exactly one clear face, not another driver)
+# and keeps only the 128-number embedding, never the photo.
+api_enroll_face_photos <- function(driver_id, paths, names = basename(paths), consent = TRUE) {
+  files <- lapply(seq_along(paths), function(i) {
+    curl::form_file(paths[i], type = if (grepl("\\.png$", tolower(names[i]))) "image/png" else "image/jpeg",
+                    name = names[i])
+  })
+  names(files) <- rep("photos", length(files))
+  req <- request(api_base_url()) |>
+    req_url_path_append("drivers", driver_id, "face-embeddings", "photos") |>
+    req_body_multipart(!!!files, consent = if (isTRUE(consent)) "true" else "false") |>
+    req_timeout(120) |>                        # the first enrollment loads the face models
+    api_authorize() |>
+    req_error(is_error = function(resp) FALSE)
+  resp <- tryCatch(req_perform(req), error = function(e) {
+    stop("Cannot reach the API at ", api_base_url(), ". Is uvicorn running?", call. = FALSE)
+  })
+  if (resp_status(resp) >= 400) api_stop(resp_status(resp), api_error_text(resp_body_json(resp)))
+  resp_body_json(resp, simplifyVector = TRUE)
 }

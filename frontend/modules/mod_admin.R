@@ -4,13 +4,13 @@
 #   - add a driver
 #   - edit a driver's name / email
 #   - deactivate or re-activate a driver (their sessions are always kept)
-#   - see and remove a driver's face samples (only dates are shown, never face data)
+#   - enroll a driver's face from photos (with the driver's consent), and see or
+#     remove their face samples (only dates are shown, never face data)
 #   - list of "unknown driver" sessions, and assign one to a driver by hand
 #     (the session's identity becomes "manual"; Admin only)
 #
-# Face samples themselves are captured with the camera (Yassin's recognition
-# tools), not from this page: a browser page cannot use the laptop camera
-# the way the detector does.
+# Enrollment: the admin uploads 1-10 photos; the server checks each one (exactly
+# one clear face, not another driver) and keeps only the 128-number embedding.
 #
 # Uses only existing API endpoints (frontend/R/api.R). uvicorn must be running.
 
@@ -63,10 +63,13 @@ admin_server <- function(id) {
 
     notify_error <- function(e) showNotification(conditionMessage(e), type = "error", duration = 8)
 
-    api_up <- reactive({
-      input$refresh
+    # Check the API every 15 s. api_up only changes when the API goes up or down,
+    # so the tables and the open driver are NOT reloaded every 15 s.
+    api_up <- reactiveVal(api_is_up())
+    observe({
       invalidateLater(15000)
-      api_is_up()
+      input$refresh
+      api_up(api_is_up())
     })
 
     output$api_status <- renderUI({
@@ -156,14 +159,32 @@ admin_server <- function(id) {
                    actionButton(ns("reactivate"), "Re-activate", class = "btn-success"))
         ),
         h5("Face samples"),
+        p(style = "color:#555",
+          if (!is.null(d$face_consent_at) && !is.na(d$face_consent_at))
+            paste("Consent to store face data given on",
+                  format(parse_api_time(d$face_consent_at), "%Y-%m-%d"))
+          else "No consent recorded yet."),
         if (is.null(samples)) {
-          p("No face samples. Enroll this driver with the camera so they can be recognized.")
+          p("No face samples yet: this driver cannot be recognized by the camera.")
         } else {
           tagList(
             DTOutput(ns("samples_table")),
             actionButton(ns("remove_sample"), "Remove selected sample")
           )
-        }
+        },
+        if (d$is_active) div(style = "margin-top:15px; padding-top:10px; border-top:1px solid #eee",
+          h5("Enroll from photos"),
+          helpText("Use 3-5 clear, front-facing photos of the driver alone, in different",
+                   "lighting. Only the face numbers are stored, never the photos."),
+          fileInput(ns("photos"), NULL, multiple = TRUE, width = "100%",
+                    accept = c("image/jpeg", "image/png", ".jpg", ".jpeg", ".png"),
+                    buttonLabel = "Choose photos...", placeholder = "JPG or PNG, up to 10"),
+          checkboxInput(ns("consent"),
+                        "The driver agreed to have their face data stored for recognition",
+                        value = FALSE),
+          actionButton(ns("enroll"), "Upload and enroll", class = "btn-primary"),
+          uiOutput(ns("enroll_result"))
+        )
       )
     })
 
@@ -194,6 +215,47 @@ admin_server <- function(id) {
         showNotification("Saved.", type = "message")
         bump()
       }, error = notify_error)
+    })
+
+    # ---------- enroll from photos ----------
+    enroll_result <- reactiveVal(NULL)
+    observeEvent(input$drivers_table_rows_selected, enroll_result(NULL), ignoreNULL = FALSE)
+
+    observeEvent(input$enroll, {
+      d <- selected(); req(d)
+      f <- input$photos
+      if (is.null(f) || nrow(f) == 0) {
+        showNotification("Choose at least one photo first.", type = "warning")
+        return()
+      }
+      if (!isTRUE(input$consent)) {
+        showNotification("Tick the consent box first: face data is only stored with the driver's agreement.",
+                         type = "warning", duration = 8)
+        return()
+      }
+      withProgress(message = "Checking the photos...", value = 0.5, {
+        tryCatch({
+          r <- api_enroll_face_photos(d$driver_id, f$datapath, f$name, consent = TRUE)
+          enroll_result(r)
+          showNotification(sprintf("%d photo(s) saved, %d not used.", r$saved, r$rejected),
+                           type = if (r$saved > 0) "message" else "warning")
+          bump()
+        }, error = notify_error)
+      })
+    })
+
+    output$enroll_result <- renderUI({
+      r <- enroll_result()
+      req(r)
+      res <- r$results
+      div(style = "margin-top:10px",
+        strong(sprintf("%d saved, %d not used. %s now has %d active face sample(s).",
+                       r$saved, r$rejected, selected()$full_name, r$active_samples)),
+        tags$ul(lapply(seq_len(nrow(res)), function(i) {
+          if (res$saved[i]) tags$li(style = "color:#2e7d32", paste(res$filename[i], "- saved"))
+          else tags$li(style = "color:#c62828", paste(res$filename[i], "-", res$reason[i]))
+        }))
+      )
     })
 
     # Deactivate: ask first

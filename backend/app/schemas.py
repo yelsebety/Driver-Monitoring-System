@@ -83,6 +83,7 @@ class DriverRead(BaseModel):
     full_name: str
     email: str | None
     is_active: bool
+    face_consent_at: datetime | None = None    # when the driver agreed to face storage
     created_at: datetime
     updated_at: datetime
 

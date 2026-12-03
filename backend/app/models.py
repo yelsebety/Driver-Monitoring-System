@@ -42,6 +42,11 @@ class Driver(Base):
         Boolean, nullable=False, server_default="true"
     )
 
+    # When the driver agreed to have their face data stored (None = not asked yet)
+    face_consent_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -295,6 +300,14 @@ class User(Base):
         String(20), nullable=False, server_default="observer"
     )
 
+    # Only for role 'driver': the driver profile this login belongs to
+    driver_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("drivers.driver_id", ondelete="RESTRICT"),
+        unique=True,
+        nullable=True,
+    )
+
     is_active: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default="true"
     )
@@ -312,8 +325,14 @@ class User(Base):
 
     __table_args__ = (
         CheckConstraint(
-            "role IN ('admin', 'observer')",
+            "role IN ('admin', 'observer', 'driver')",
             name="valid_user_role",
+        ),
+        # A driver login must point to a driver; admins and observers must not
+        CheckConstraint(
+            "(role = 'driver' AND driver_id IS NOT NULL) OR "
+            "(role <> 'driver' AND driver_id IS NULL)",
+            name="valid_user_driver_link",
         ),
         Index("idx_users_email", "email"),
     )
