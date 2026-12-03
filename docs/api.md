@@ -1,0 +1,736 @@
+# API Reference
+
+## 1. Overview
+
+The Driver Monitoring System uses a REST API built with FastAPI to connect the computer vision engine, PostgreSQL database, and R Shiny frontend.
+
+The API is responsible for:
+
+- Authentication and authorization.
+- Driver profile management.
+- Facial recognition enrollment and embedding retrieval.
+- Monitoring session creation and management.
+- Behavior-event ingestion and retrieval.
+- Driver statistics and driving scores.
+- Administrative account management.
+
+**Base URL (local development):**
+
+```text
+http://127.0.0.1:8000
+```
+
+Interactive API documentation is available at:
+
+- Swagger UI: `/docs`
+- ReDoc: `/redoc`
+
+## 2. Authentication and Authorization
+
+The API uses JSON Web Tokens (JWT) for user authentication.
+
+After a successful login, the API returns an access token. Protected endpoints require the token in the HTTP Authorization header:
+
+```http
+Authorization: Bearer <access_token>
+```
+
+The backend retrieves the current user from the database for authenticated requests. Deactivated accounts cannot continue using the API.
+
+### User Roles
+
+The system supports three roles:
+
+| Role | Description |
+|---|---|
+| `admin` | Manages drivers, accounts, face enrollment, and administrative operations |
+| `observer` | Views monitoring information, sessions, statistics, and leaderboard |
+| `driver` | Accesses personal profile, statistics, session events, and ranking |
+
+### Access Control
+
+| API Area | Admin | Observer | Driver | Camera Service |
+|---|:---:|:---:|:---:|:---:|
+| Authentication | Yes | Yes | Yes | No |
+| Driver management | Yes | Yes (read-only) | No | Limited lookup |
+| Face enrollment | Yes | No | No | No |
+| Face recognition embeddings | No | No | No | Yes |
+| Session creation and event ingestion | No | No | No | Yes |
+| Session history and dashboard | Yes | Yes | Personal data only | No |
+| Driver statistics | Yes | Yes | Personal data only | No |
+| Leaderboard | Yes | Yes | No | No |
+| Personal ranking | No | No | Yes | No |
+| User account administration | Yes | No | No | No |
+
+The camera service authenticates using a separate API key sent in the `X-Camera-API-Key` header rather than a user JWT.
+
+## 3. Authentication Endpoints
+
+Router: `backend/app/routers/auth.py`
+
+### POST `/auth/login`
+
+Authenticates a user using email and password.
+
+**Request body:**
+
+```json
+{
+  "email": "admin@example.com",
+  "password": "your-password"
+}
+```
+
+**Successful response:**
+
+```json
+{
+  "access_token": "<jwt-token>",
+  "token_type": "bearer"
+}
+```
+
+Authentication failures return an unauthorized response. Deactivated accounts are rejected.
+
+### GET `/auth/me`
+
+Returns information about the currently authenticated user.
+
+**Authentication:** All roles.
+
+### POST `/auth/change-password`
+
+Changes the password of the currently authenticated user.
+
+**Request body:**
+
+```json
+{
+  "current_password": "old-password",
+  "new_password": "new-password"
+}
+```
+
+The new password must contain between 8 and 128 characters. The current password must be correct, and the new password cannot be the same as the existing password.
+
+**Successful response:** `204 No Content`.
+
+## 4. Driver Management
+
+Router: `backend/app/routers/drivers.py`
+
+### POST `/drivers`
+
+Creates a new driver profile.
+
+**Access:** Admin.
+
+**Request body:**
+
+```json
+{
+  "full_name": "Ali Ahmed",
+  "email": "ali@example.com"
+}
+```
+
+Email is optional.
+
+**Successful response:** `201 Created`, returning the driver profile.
+
+### GET `/drivers`
+
+Returns a list of drivers.
+
+**Access:** Admin, Observer.
+
+**Query parameters:**
+
+| Parameter | Type | Description |
+|---|---|---|
+| `include_inactive` | Boolean | Include deactivated drivers; defaults to false |
+| `search` | String | Search by driver name or email |
+
+### GET `/drivers/{driver_id}`
+
+Returns a specific driver profile.
+
+**Access:** Admin, Observer.
+
+### PUT `/drivers/{driver_id}`
+
+Updates a driver's profile.
+
+**Access:** Admin.
+
+Supported fields:
+
+- `full_name`
+- `email`
+- `is_active`
+
+Only supplied fields are changed. Driver profiles can be reactivated by setting `is_active` to true.
+
+### DELETE `/drivers/{driver_id}`
+
+Deactivates a driver profile.
+
+**Access:** Admin.
+
+This is a soft deletion: the driver record and historical session data are preserved.
+
+### GET `/drivers/camera/lookup`
+
+Looks up active drivers by name for the camera service.
+
+**Access:** Camera API key.
+
+## 5. Face Embedding Management
+
+Router: `backend/app/routers/face_embeddings.py`
+
+Facial recognition uses OpenCV YuNet for face detection and OpenCV SFace for face recognition.
+
+The system stores 128-dimensional face embeddings separately from driver profiles.
+
+### POST `/drivers/{driver_id}/face-embeddings`
+
+Registers a generated face embedding for an active driver.
+
+**Access:** Admin.
+
+**Request body:**
+
+```json
+{
+  "embedding": [0.1, 0.2, 0.3],
+  "model_name": "OpenCV SFace",
+  "capture_method": "live_scan"
+}
+```
+
+The example embedding is abbreviated for illustration. The actual request must contain exactly 128 finite numeric values.
+
+Supported capture methods:
+
+- `photo_upload`
+- `live_scan`
+
+### GET `/drivers/{driver_id}/face-embeddings`
+
+Returns the metadata of a driver's face embeddings.
+
+**Access:** Admin.
+
+**Query parameter:**
+
+| Parameter | Description |
+|---|---|
+| `include_inactive` | Include deactivated embeddings; defaults to false |
+
+Embedding vectors are not included in this administrative response.
+
+### DELETE `/face-embeddings/{embedding_id}`
+
+Deactivates a face embedding.
+
+**Access:** Admin.
+
+This is a soft deactivation rather than permanent deletion.
+
+### GET `/face-embeddings/recognition`
+
+Returns active face embeddings for active drivers.
+
+**Access:** Camera API key.
+
+This endpoint supplies the computer vision engine with the embedding data needed for driver recognition.
+
+### POST `/drivers/{driver_id}/face-embeddings/photos`
+
+Enrolls a driver using uploaded photographs.
+
+**Access:** Admin.
+
+The endpoint:
+
+- Requires explicit consent through the `consent` field.
+- Accepts up to 10 photographs.
+- Limits each photograph to 5 MB.
+- Processes photographs to generate SFace embeddings.
+- Checks for duplicate faces against other active drivers.
+- Stores successfully generated embeddings.
+- Does not store the original uploaded photographs through this endpoint.
+- Records the consent timestamp when the first successful enrollment occurs.
+
+The response reports the number of saved and rejected photographs, the active sample count, consent timestamp, and per-photo results.
+
+## 6. Monitoring Sessions
+
+Router: `backend/app/routers/sessions.py`
+
+Session management is primarily handled by the computer vision engine through camera-service authentication.
+
+### POST `/sessions/start`
+
+Creates a new monitoring session.
+
+**Access:** Camera API key.
+
+**Request body:**
+
+```json
+{
+  "identity_status": "recognized",
+  "driver_id": "00000000-0000-0000-0000-000000000000",
+  "recognition_score": 0.75,
+  "started_at": "2026-11-29T22:30:00+02:00",
+  "session_code": "S22"
+}
+```
+
+Fields:
+
+| Field | Description |
+|---|---|
+| `identity_status` | `recognized`, `unknown`, or `manual` |
+| `driver_id` | Required for recognized/manual identities; null for unknown |
+| `recognition_score` | Optional recognition score between -1 and 1 |
+| `started_at` | Optional timezone-aware timestamp |
+| `session_code` | Optional session identifier, such as `S22` |
+
+If the start timestamp is omitted, the server uses its current time. If the session code is omitted, the backend generates the next available code.
+
+The new session has a running status.
+
+### PATCH `/sessions/{session_id}/identity`
+
+Assigns a recognized driver to a running session.
+
+**Access:** Camera API key.
+
+The session must be running, and the driver must be active. The endpoint does not overwrite a manually assigned identity.
+
+### POST `/sessions/{session_id}/events`
+
+Submits behavior events for a monitoring session.
+
+**Access:** Camera API key.
+
+**Request body:**
+
+```json
+{
+  "events": [
+    {
+      "timestamp": "2026-11-29T22:30:01+02:00",
+      "behavior": "Normal",
+      "ear": 0.28,
+      "head_pose": "Forward",
+      "confidence": 0.95,
+      "alert_triggered": false
+    },
+    {
+      "timestamp": "2026-11-29T22:30:02+02:00",
+      "behavior": "Drowsy",
+      "ear": 0.17,
+      "head_pose": "Forward",
+      "confidence": 0.91,
+      "alert_triggered": true
+    }
+  ]
+}
+```
+
+Supported behavior labels:
+
+- `Normal`
+- `Drowsy`
+- `Distracted`
+- `Using Phone`
+- `Eating`
+- `Drinking`
+
+Validation rules:
+
+| Field | Rule |
+|---|---|
+| `timestamp` | Timezone-aware timestamp |
+| `behavior` | One of the six supported labels |
+| `ear` | Optional, non-negative number |
+| `head_pose` | Optional, maximum 50 characters |
+| `confidence` | Optional, between 0 and 1 |
+| `alert_triggered` | Boolean, defaults to false |
+
+A batch must contain between 1 and 500 events. Events can only be submitted to a running session.
+
+The response reports the session ID and number of inserted events.
+
+### POST `/sessions/{session_id}/stop`
+
+Stops a monitoring session.
+
+**Access:** Camera API key.
+
+**Request body:**
+
+```json
+{
+  "termination_reason": "face_missing_timeout",
+  "ended_at": "2026-11-29T22:35:00+02:00"
+}
+```
+
+Supported termination reasons:
+
+- `manual_stop`
+- `face_missing_timeout`
+- `camera_failure`
+- `system_interruption`
+- `other`
+
+The end timestamp is optional; if omitted, the server uses its current time.
+
+Camera failures and system interruptions produce an `interrupted` session status. Other termination reasons produce a `completed` status.
+
+### PATCH `/sessions/{session_id}/manual-identity`
+
+Allows an administrator to manually assign a driver to an unknown session.
+
+**Access:** Admin.
+
+**Request body:**
+
+```json
+{
+  "driver_id": "00000000-0000-0000-0000-000000000000"
+}
+```
+
+Only unknown sessions can be manually assigned, and the selected driver must be active.
+
+### GET `/sessions/{session_id}`
+
+Returns session details, including:
+
+- Session information.
+- Driver name.
+- Total event count.
+- Alert count.
+- Behavior counts.
+
+**Access:** Admin, Observer.
+
+### GET `/sessions/{session_id}/events`
+
+Returns behavior events for a specific session, ordered by timestamp.
+
+**Access:** Admin, Observer.
+
+**Query parameters:**
+
+| Parameter | Default | Limits |
+|---|---:|---|
+| `limit` | 1000 | 1–10000 |
+| `offset` | 0 | Minimum 0 |
+
+### GET `/drivers/{driver_id}/sessions`
+
+Returns the selected driver's monitoring sessions, newest first.
+
+**Access:** Admin, Observer.
+
+### GET `/drivers/{driver_id}/statistics`
+
+Returns aggregate statistics for a selected driver.
+
+**Access:** Admin, Observer.
+
+The response includes:
+
+- Total sessions.
+- Completed sessions.
+- Total driving time.
+- Last session timestamp.
+- Total behavior events.
+- Total alerts.
+- Behavior counts.
+- Overall driving score.
+- Individual session summaries.
+
+## 7. Dashboard Endpoints
+
+Router: `backend/app/routers/dashboard.py`
+
+These endpoints supply the R Shiny dashboard with monitoring information.
+
+All require an authenticated Admin or Observer account.
+
+### GET `/sessions`
+
+Returns monitoring sessions, newest first.
+
+**Query parameters:**
+
+| Parameter | Description |
+|---|---|
+| `driver_id` | Filter by driver |
+| `identity_status` | Filter by `recognized`, `unknown`, or `manual` |
+| `status` | Filter by `running`, `completed`, or `interrupted` |
+
+### GET `/events/export`
+
+Exports behavior-event information for dashboard and analysis use.
+
+**Query parameters:**
+
+| Parameter | Description |
+|---|---|
+| `driver_id` | Optional filter for a specific driver |
+
+The exported data includes:
+
+- Session code.
+- Driver name.
+- Identity status.
+- Event timestamp.
+- Behavior.
+- EAR.
+- Head pose.
+- Confidence.
+- Alert status.
+
+### GET `/live/state`
+
+Returns the latest monitoring state for the live dashboard.
+
+**Query parameter:**
+
+| Parameter | Default | Limits |
+|---|---:|---|
+| `recent` | 15 | 1–100 |
+
+The endpoint prioritizes the newest running session. If there is no running session, it returns the newest available session.
+
+The response includes session information, driver identity, start time, last event timestamp, elapsed time since the last event, and recent behavior events.
+
+The frontend can periodically request this endpoint to refresh the live dashboard.
+
+## 8. Driver Personal Dashboard
+
+Router: `backend/app/routers/me.py`
+
+These endpoints are exclusively available to authenticated Driver accounts.
+
+The driver identity is derived from the authenticated account rather than a driver ID supplied by the client.
+
+This prevents a driver from requesting another driver's personal information.
+
+### GET `/me/driver`
+
+Returns the logged-in driver's own profile.
+
+### GET `/me/statistics`
+
+Returns the logged-in driver's statistics and session summaries.
+
+The response uses the same statistics structure as `/drivers/{driver_id}/statistics`.
+
+### GET `/me/sessions/{session_id}/events`
+
+Returns the events belonging to one of the logged-in driver's sessions.
+
+**Query parameters:**
+
+| Parameter | Default | Limits |
+|---|---:|---|
+| `limit` | 1000 | 1–10000 |
+| `offset` | 0 | Minimum 0 |
+
+If the session does not exist or does not belong to the logged-in driver, the API returns `404 Not Found`.
+
+### GET `/me/rank`
+
+Returns the logged-in driver's:
+
+- Mean score.
+- Standard deviation.
+- 95% confidence interval.
+- Personal rank, if eligible.
+- Number of ranked drivers.
+- Scoring rules.
+
+Other drivers' names and scores are never returned by this endpoint.
+
+## 9. Scoring and Leaderboard
+
+Router: `backend/app/routers/scores.py`
+
+### GET `/leaderboard`
+
+Returns the leaderboard for active drivers.
+
+**Access:** Admin, Observer.
+
+The response includes:
+
+- Driver IDs and names.
+- Mean session scores.
+- Standard deviation.
+- 95% confidence intervals.
+- Individual session scores.
+- Rank, where eligible.
+- Scoring rules and minimum data requirements.
+
+Drivers with fewer than three scored sessions are included but appear without a rank.
+
+The scoring implementation is documented separately in [Scoring Methodology](scoring.md).
+
+## 10. User Account Administration
+
+Router: `backend/app/routers/users.py`
+
+All endpoints require Admin authentication.
+
+### GET `/users`
+
+Returns all login accounts, ordered by role and name.
+
+The response does not include password hashes.
+
+### POST `/users`
+
+Creates a login account.
+
+**Request body:**
+
+```json
+{
+  "full_name": "Ali Ahmed",
+  "email": "ali@example.com",
+  "password": "starting-password",
+  "role": "driver",
+  "driver_id": "00000000-0000-0000-0000-000000000000"
+}
+```
+
+Supported roles:
+
+- `admin`
+- `observer`
+- `driver`
+
+A driver account must be associated with an existing active driver profile. Each driver can have only one login account.
+
+For Admin and Observer accounts, `driver_id` must be omitted or null, and a name is required.
+
+Passwords must contain between 8 and 128 characters. Passwords are hashed before being stored.
+
+### PATCH `/users/{user_id}`
+
+Updates an account.
+
+Supported fields:
+
+- `full_name`
+- `email`
+- `is_active`
+
+Only supplied fields are changed.
+
+Administrators cannot deactivate their own account.
+
+### POST `/users/{user_id}/password`
+
+Sets a new starting password for an account.
+
+**Request body:**
+
+```json
+{
+  "new_password": "new-starting-password"
+}
+```
+
+The password must contain between 8 and 128 characters.
+
+The endpoint returns `204 No Content` after a successful update.
+
+## 11. General and Health Endpoints
+
+Router: `backend/app/main.py`
+
+### GET `/`
+
+Returns a welcome message and API documentation location.
+
+### GET `/health`
+
+Checks whether the API service is responding.
+
+This endpoint does not require a database connection.
+
+### GET `/health/db`
+
+Checks database connectivity and returns database and migration information.
+
+**Access:** Authenticated user.
+
+A database failure returns `503 Service Unavailable`.
+
+## 12. Common Validation and Error Behavior
+
+The API uses Pydantic schemas to validate incoming request data.
+
+Important validation rules include:
+
+| Data | Validation |
+|---|---|
+| Driver name | 2–100 characters |
+| Email | Valid email format, normalized to lowercase |
+| Password | 8–128 characters for account creation/reset |
+| Session timestamp | Timezone required |
+| Recognition score | -1 to 1 |
+| Event confidence | 0 to 1 |
+| Event batch | 1–500 events |
+| Face embedding | Exactly 128 finite values |
+
+Common HTTP status codes:
+
+| Status | Meaning |
+|---|---|
+| 200 | Successful request |
+| 201 | Resource created |
+| 204 | Successful operation with no response body |
+| 400 | Invalid operation or account state |
+| 401 | Missing or invalid authentication |
+| 403 | Authenticated user lacks permission or account is deactivated |
+| 404 | Requested resource not found or not accessible |
+| 409 | Conflict, such as duplicate email |
+| 422 | Request validation failure |
+| 503 | Database service unavailable |
+
+The exact response body depends on the endpoint and error condition.
+
+## 13. Security and Privacy Considerations
+
+The API implements several protections:
+
+1. JWT-based authentication for user accounts.
+2. Role-based authorization for administrative, observer, and driver operations.
+3. A separate camera API key for computer vision service endpoints.
+4. Ownership checks on driver-specific session data.
+5. Password hashing before database storage.
+6. Separation of face embeddings from ordinary driver profile responses.
+7. Soft deactivation of driver profiles and face embeddings to preserve historical records.
+8. No password hashes in user account responses.
+9. No exposure of other drivers' identities or scores through the personal ranking endpoint.
+
+Facial embeddings are biometric data and must be protected as sensitive information. Database access, backups, and enrollment procedures should follow appropriate privacy and consent requirements.
+
+## 14. Related Documentation
+
+- [Project README](../README.md)
+- [System Architecture](architecture.md)
+- [Database and Interface Contract](interface_contract.md)
+- [Scoring Methodology](scoring.md)

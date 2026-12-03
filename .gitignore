@@ -18,3 +18,7 @@ models/test-images/
 # Generated runtime and driver data
 /data/sessions/*.csv
 /analysis/output/stats_driver_scores.csv
+# Python test and coverage artifacts
+.pytest_cache/
+.coverage
+htmlcov/

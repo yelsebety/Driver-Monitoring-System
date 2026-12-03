@@ -1,27 +1,313 @@
-# Interface Contract
+# System Interface Contract
 
-Agree on this in week 1, before writing detection code.
+## 1. Purpose
 
-## Database table: events
+This document describes the current interfaces and data exchange between the components of the Driver Monitoring System.
 
-| Column | Type | Notes |
-|---|---|---|
-| Session_ID | text | e.g. S01 |
-| Timestamp | text | Full ISO datetime |
-| Behavior | text | Normal, Drowsy, Distracted, Using Phone, Eating, Drinking |
-| EAR | real | |
-| Head_Pose | text | Forward, Down/Side, ... |
-| Confidence | real | 0 to 1 |
-| Alert | text | ON / OFF |
+The system uses FastAPI as its central backend, PostgreSQL for persistent storage, a Python computer vision engine for driver monitoring, and an R Shiny frontend for dashboard and administration.
 
-## Detector outputs (to be agreed)
+## 2. System Architecture
 
-- Face analysis (A):
-- Object detection (B):
-- State machine (B):
+```text
+                 ┌──────────────────────┐
+                 │    R Shiny Frontend  │
+                 │ Dashboard / Admin   │
+                 └──────────┬───────────┘
+                            │ HTTP / REST
+                            ▼
+                 ┌──────────────────────┐
+                 │     FastAPI Backend  │
+                 │ Authentication      │
+                 │ Business Logic       │
+                 │ Data Validation      │
+                 └──────────┬───────────┘
+                            │ SQLAlchemy
+                            ▼
+                 ┌──────────────────────┐
+                 │   PostgreSQL (Neon)  │
+                 │ Drivers / Sessions   │
+                 │ Events / Embeddings  │
+                 │ Users                │
+                 └──────────────────────┘
+                            ▲
+                            │ HTTP / REST
+                 ┌──────────┴───────────┐
+                 │ Python Camera Engine │
+                 │ Face Recognition     │
+                 │ Behavior Detection   │
+                 │ Event Logging        │
+                 └──────────────────────┘
+```
 
-## API endpoints (to be agreed)
+The frontend and camera engine communicate with the database through FastAPI. Neither component connects directly to PostgreSQL.
 
-- Start session:
-- Stop session:
-- Current state:
+## 3. Main Components
+
+| Component | Responsibility |
+|---|---|
+| Python Camera Engine | Camera processing, face recognition, behavior classification, alerts, and session lifecycle |
+| FastAPI Backend | Authentication, authorization, validation, database operations, and API services |
+| PostgreSQL | Persistent storage for drivers, users, embeddings, sessions, and behavior events |
+| R Shiny Frontend | Live monitoring dashboard, statistics, leaderboard, and administration |
+| Analysis Scripts | Statistical analysis and evaluation of recorded monitoring data |
+
+## 4. Database Interface
+
+The database contains five main entities.
+
+### Drivers
+
+Stores driver profile information.
+
+| Field | Description |
+|---|---|
+| `driver_id` | UUID primary key |
+| `full_name` | Driver's name |
+| `email` | Optional driver email |
+| `is_active` | Whether the driver profile is active |
+| `face_consent_at` | Face enrollment consent timestamp |
+| `created_at` | Record creation timestamp |
+| `updated_at` | Last update timestamp |
+
+### Face Embeddings
+
+Stores biometric representations used for facial recognition.
+
+| Field | Description |
+|---|---|
+| `embedding_id` | UUID primary key |
+| `driver_id` | Foreign key referencing drivers |
+| `embedding` | 128-dimensional vector |
+| `model_name` | Face recognition model |
+| `capture_method` | `photo_upload` or `live_scan` |
+| `is_active` | Whether the embedding is active |
+| `created_at` | Record creation timestamp |
+
+Each embedding belongs to a driver. Deleting a driver through a database-level cascade removes its associated embedding records.
+
+### Sessions
+
+Stores individual monitoring sessions.
+
+| Field | Description |
+|---|---|
+| `session_id` | UUID primary key |
+| `session_code` | Unique human-readable session identifier |
+| `driver_id` | Optional foreign key referencing drivers |
+| `started_at` | Session start timestamp |
+| `ended_at` | Session end timestamp |
+| `duration_seconds` | Session duration |
+| `status` | `running`, `completed`, or `interrupted` |
+| `termination_reason` | Reason the session ended |
+| `identity_status` | `recognized`, `unknown`, or `manual` |
+| `recognition_score` | Recognition similarity score |
+| `created_at` | Record creation timestamp |
+
+A session can exist without an assigned driver when the driver's identity is unknown.
+
+### Behavior Events
+
+Stores behavior observations recorded during monitoring.
+
+| Field | Description |
+|---|---|
+| `event_id` | Auto-incrementing primary key |
+| `session_id` | Foreign key referencing sessions |
+| `timestamp` | Event timestamp |
+| `behavior` | Classified behavior |
+| `ear` | Eye Aspect Ratio |
+| `head_pose` | Estimated head orientation |
+| `confidence` | Classification confidence |
+| `alert_triggered` | Whether an alert was triggered |
+| `created_at` | Record creation timestamp |
+
+Supported behavior labels:
+
+- `Normal`
+- `Drowsy`
+- `Distracted`
+- `Using Phone`
+- `Eating`
+- `Drinking`
+
+### Users
+
+Stores login accounts and their permissions.
+
+| Field | Description |
+|---|---|
+| `user_id` | UUID primary key |
+| `full_name` | Account holder's name |
+| `email` | Unique login email |
+| `password_hash` | Hashed password |
+| `role` | `admin`, `observer`, or `driver` |
+| `driver_id` | Optional link to a driver profile |
+| `is_active` | Whether the account is active |
+| `created_at` | Account creation timestamp |
+| `updated_at` | Last update timestamp |
+
+A driver account must be associated with a driver profile. Admin and Observer accounts are not linked to driver profiles.
+
+## 5. Entity Relationships
+
+- One driver can have multiple face embeddings.
+- One driver can have multiple monitoring sessions.
+- One monitoring session can contain multiple behavior events.
+- A session can have no assigned driver when identity is unknown.
+- A driver can have one associated login account.
+- A session's historical data is preserved when a driver profile is deactivated.
+
+```text
+Drivers
+  │
+  ├──────────< Face Embeddings
+  │
+  ├──────────< Sessions
+  │               │
+  │               └──────────< Behavior Events
+  │
+  └─────────── Users (one-to-one, optional)
+```
+
+## 6. Camera Engine ↔ FastAPI Interface
+
+The Python camera engine communicates with FastAPI using HTTP requests.
+
+Camera-service requests authenticate through the `X-Camera-API-Key` header.
+
+### Driver Recognition
+
+1. The camera engine detects a face.
+2. The face recognition model generates an embedding.
+3. The engine requests active recognition embeddings from `GET /face-embeddings/recognition`.
+4. The engine compares the current face embedding with stored driver embeddings.
+5. A recognized driver is associated with the monitoring session.
+
+### Session Creation
+
+`POST /sessions/start`
+
+Creates a new session with its identity status and optional driver association.
+
+### Identity Updates
+
+`PATCH /sessions/{session_id}/identity`
+
+Updates the identity of a running session when a driver is recognized.
+
+### Behavior Event Submission
+
+`POST /sessions/{session_id}/events`
+
+Sends behavior events to the backend in batches of up to 500 events.
+
+### Session Termination
+
+`POST /sessions/{session_id}/stop`
+
+Ends the monitoring session and records its termination reason.
+
+## 7. Driver Enrollment Interface
+
+Administrators manage driver profiles and facial enrollment through the Admin interface.
+
+The enrollment workflow is:
+
+1. Create a driver profile through `POST /drivers`.
+2. Select the driver in the Admin interface.
+3. Upload up to 10 face photographs.
+4. Confirm consent.
+5. Submit the photographs through `POST /drivers/{driver_id}/face-embeddings/photos`.
+6. The backend validates the images, generates embeddings, checks for duplicate faces, and stores successful samples.
+
+The photo enrollment endpoint does not retain the original uploaded photographs.
+
+## 8. FastAPI ↔ R Shiny Interface
+
+The R Shiny frontend communicates with FastAPI through HTTP requests.
+
+The frontend uses the API for:
+
+- Authentication.
+- Driver management.
+- User account management.
+- Face enrollment.
+- Session history.
+- Behavior-event retrieval.
+- Driver statistics.
+- Live monitoring state.
+- Leaderboard and scoring information.
+
+The frontend does not query PostgreSQL directly.
+
+The live dashboard retrieves the latest monitoring state through `GET /live/state`.
+
+## 9. Authentication and Permissions
+
+The system supports three user roles:
+
+| Role | Permissions |
+|---|---|
+| Admin | Driver and user management, enrollment, and full dashboard access |
+| Observer | Read-only monitoring, session, statistics, and leaderboard access |
+| Driver | Personal profile, statistics, session events, and ranking |
+
+User requests authenticate using JWT bearer tokens.
+
+Camera-service requests use a separate API key.
+
+## 10. Session Lifecycle
+
+The camera engine supports automatic standby and session management.
+
+```text
+       ┌─────────────────────┐
+       │   Waiting for Face  │
+       └──────────┬──────────┘
+                  │ Face detected
+                  ▼
+       ┌─────────────────────┐
+       │  3-Second Countdown │
+       └──────────┬──────────┘
+                  │ Face remains
+                  ▼
+       ┌─────────────────────┐
+       │   Start Session     │
+       └──────────┬──────────┘
+                  │
+                  ▼
+       ┌─────────────────────┐
+       │  Driver Monitoring  │
+       └──────────┬──────────┘
+                  │ No face for 10 seconds
+                  ▼
+       ┌─────────────────────┐
+       │   Stop Session      │
+       └──────────┬──────────┘
+                  │
+                  └──────────────► Return to standby
+```
+
+The camera remains available during standby. A new session is created when a face remains present through the startup countdown.
+
+Pressing `q` exits the camera application.
+
+## 11. Data and Interface Constraints
+
+- Driver IDs, session IDs, and embedding IDs use UUIDs.
+- Session codes are unique identifiers such as `S01`.
+- Behavior labels must match the supported values.
+- Event timestamps must be timezone-aware.
+- Event confidence values must be between 0 and 1.
+- Recognition scores must be between -1 and 1.
+- Face embeddings must contain exactly 128 finite numeric values.
+- Behavior-event batches contain between 1 and 500 events.
+- Only running sessions accept new behavior events.
+- Inactive drivers cannot be used for new recognized or manually assigned sessions.
+
+## 12. Related Documentation
+
+- [Project README](../README.md)
+- [API Reference](api.md)
+- [Scoring Methodology](scoring.md)
+- [System Architecture](architecture.md)
