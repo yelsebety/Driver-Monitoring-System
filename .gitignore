@@ -15,3 +15,6 @@ models/*.onnx
 .RData
 !**/.gitkeep
 models/test-images/
+# Generated runtime and driver data
+/data/sessions/*.csv
+/analysis/output/stats_driver_scores.csv
