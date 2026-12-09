@@ -14,8 +14,10 @@
 #
 # Data: from the database through FastAPI (uvicorn must run). If the API does not
 # answer, every tab falls back to the CSV files in data/sessions automatically.
-#   Live Monitor     - the newest session, refreshed every second, while
-#                      `python -m backend.main` runs
+#   Live Monitor     - LIVE / waiting / camera not connected at the top, and the
+#                      running session's behavior, refreshed every second.
+#                      (A driver starts it from My dashboard: open a second tab,
+#                      log in there as admin or observer and watch it here.)
 #   Overview         - the 6 analysis charts, for the driver and sessions you pick
 #   Statistics       - results of scripts/run_statistics.R (+ a button to re-run it)
 #   Session Explorer - one session as a timeline and a table
@@ -150,8 +152,7 @@ main_ui <- function(user) {
       # ---- 1. Live monitor ----
       tabPanel("Live Monitor",
         br(),
-        p("Start the API (uvicorn) and the detector (python -m backend.main). This page shows",
-          "the newest session every second. The camera sends its events every few seconds."),
+        uiOutput("live_status"),
         uiOutput("live_banner"),
         uiOutput("live_cards"),
         h4("Recent events"),
@@ -368,9 +369,10 @@ server <- function(input, output, session) {
   # ---------- 1. Live monitor ----------
   # From the database (GET /live/state); from the newest CSV file if the API is off.
   # Both give: the last row, the recent risky rows, and how old the data is.
-  live_data <- reactive({
-    req(is_staff())
-    invalidateLater(1000)
+  # Asked every second, but the cards and the table only redraw when NEW events
+  # arrived (about every 3 s). Redrawing every second made the Recent events
+  # table blink empty: with the online database each redraw is slower than a second.
+  load_live <- function() {
     st <- tryCatch(api_get("live/state", query = list(recent = 30), timeout_seconds = 2),
                    error = function(e) NULL)
     if (!is.null(st)) {
@@ -404,17 +406,72 @@ server <- function(input, output, session) {
     modified <- file.info(path)$mtime
     list(rows = rows, age = as.numeric(difftime(Sys.time(), modified, units = "secs")),
          source = "CSV", where = basename(path), updated = format(modified, "%H:%M:%S"))
+  }
+
+  live_data <- reactiveVal(NULL)       # changes only when new events arrived
+  live_age <- reactiveVal(Inf)         # seconds since the newest event (ticks)
+  observe({
+    req(is_staff())
+    invalidateLater(1000)
+    ld <- load_live()
+    live_age(if (is.null(ld)) Inf else ld$age)
+    old <- isolate(live_data())
+    same <- !is.null(ld) && !is.null(old) &&
+      identical(ld$rows, old$rows) && identical(ld$where, old$where)
+    if (!same && !(is.null(ld) && is.null(old))) live_data(ld)
   })
 
   # The camera sends events every ~3 s, so data up to 10 s old still counts as live
   LIVE_MAX_AGE <- 10
 
+  # Is a session running right now? (camera status from the API, every 2 s)
+  live_status <- reactiveVal(NULL)
+  observe({
+    req(is_staff())
+    invalidateLater(2000)
+    new <- api_live_status()
+    if (!identical(new, isolate(live_status()))) live_status(new)
+  })
+  is_live <- reactive(identical(live_status()$state, "live"))
+
+  output$live_status <- renderUI({
+    st <- live_status()
+    req(st)
+    line <- function(color, dot, ...) div(class = "card",
+      style = paste0("border-left:6px solid ", color, "; font-size:18px"),
+      span(style = paste0("color:", color, "; font-size:22px; margin-right:8px"), dot), ...)
+    switch(st$state,
+      live = {
+        invalidateLater(1000)                       # the running time ticks
+        s <- st$session
+        started <- parse_api_time(s$started_at)
+        running <- as.numeric(difftime(Sys.time(), started, units = "secs"))
+        check <- switch(if (is.null(s$verification_status)) "none" else s$verification_status,
+          verified = "face verified", pending = "checking face...",
+          mismatch = "FACE IS ANOTHER DRIVER (flagged)", not_verified = "face not recognized (flagged)",
+          reviewed = "reviewed", none = s$identity_status)
+        line("#2e7d32", "\u25CF",
+             strong("LIVE: "),
+             paste(s$session_code, if (is.null(s$driver_name)) "Unknown driver" else s$driver_name,
+                   check, paste("running", format_duration(running)), sep = "  \u00B7  "))
+      },
+      waiting = line("#78909c", "\u25CB", strong("No session running. "),
+                     "The camera is waiting for a driver to log in and press Start."),
+      offline = line("#c62828", "\u25CF", strong("Camera not connected. "),
+                     "Start the system with: python start_system.py"),
+      api_down = line("#c62828", "\u25CF", strong("API not reachable. "),
+                      "Start the system with: python start_system.py")
+    )
+  })
+
   output$live_banner <- renderUI({
+    req(is_live())                    # the big behavior banner only while a session runs
     ld <- live_data()
     if (is.null(ld)) return(div(class = "alert-banner", style = "background:#78909c",
                                 "No session data yet"))
     last <- ld$rows[1, ]
-    if (is.na(ld$age) || ld$age > LIVE_MAX_AGE) {
+    age <- live_age()
+    if (is.na(age) || age > LIVE_MAX_AGE) {
       return(div(class = "alert-banner", style = "background:#78909c",
                  sprintf("Detector not running (last update %s, %s, from %s)",
                          ld$updated, ld$where, ld$source)))
@@ -433,7 +490,7 @@ server <- function(input, output, session) {
     req(ld)
     last <- ld$rows[1, ]
     color <- color_for(last$Behavior)
-    tagList(
+    cards <- tagList(
       fluidRow(
         column(2, stat_card("Session", last$Session_ID)),
         column(2, stat_card("Behavior", last$Behavior, color)),
@@ -445,6 +502,9 @@ server <- function(input, output, session) {
       ),
       helpText(paste0("Data from: ", ld$source, " (", ld$where, ")"))
     )
+    if (is_live()) return(cards)
+    tagList(h4(style = "color:#78909c", paste0("Last session: ", ld$where, " (ended, not live)")),
+            div(style = "opacity:0.6", cards))
   })
 
   output$live_table <- renderDT({
@@ -452,8 +512,9 @@ server <- function(input, output, session) {
     req(ld)
     recent <- ld$rows %>% filter(Behavior != "Normal") %>% head(15)
     datatable(recent, rownames = FALSE,
-              options = list(dom = "t", pageLength = 15, ordering = FALSE))
-  })
+              options = list(dom = "t", pageLength = 15, ordering = FALSE,
+                             language = list(emptyTable = "No risky behavior in the last 30 seconds")))
+  }, server = FALSE)      # rows sent with the table: no second request that can be missed
 
   # ---------- 2. Overview ----------
   ov_data <- reactive({

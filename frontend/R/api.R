@@ -503,3 +503,18 @@ verification_label <- function(x) {
   out[is.na(out)] <- ""
   out
 }
+
+# Staff: what the Live Monitor should say at the top.
+# state = "live" (a session is running; session = its details), "waiting" (camera
+# connected, nobody driving), "offline" (camera program not running) or
+# "api_down" (FastAPI not reachable).
+api_live_status <- function() {
+  cam <- tryCatch(api_camera_status(), error = function(e) NULL)
+  if (is.null(cam)) return(list(state = "api_down"))
+  if (!isTRUE(cam$online)) return(list(state = "offline"))
+  if (is.null(cam$active_session_id)) return(list(state = "waiting"))
+  s <- tryCatch(api_get(paste0("sessions/", cam$active_session_id), timeout_seconds = 3),
+                error = function(e) NULL)
+  if (is.null(s)) return(list(state = "waiting"))
+  list(state = "live", session = s)
+}
