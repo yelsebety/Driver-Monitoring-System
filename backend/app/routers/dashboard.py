@@ -1,4 +1,3 @@
-
 """Endpoints that feed the whole R dashboard (Overview, Statistics,
 Session Explorer, Live Monitor) and the statistics script.
 
@@ -19,6 +18,7 @@ from sqlalchemy.orm import Session
 
 from backend.app.database import get_db
 from backend.app.models import BehaviorEvent, Driver, MonitoringSession
+from backend.app.routers import camera_control
 from backend.app.routers.auth import require_authenticated_user
 
 router = APIRouter(tags=["Dashboard"])
@@ -74,6 +74,10 @@ class LiveState(BaseModel):
     last_event_at: datetime | None = None
     seconds_since_last_event: float | None = None
     recent_events: list[LiveEvent] = []
+    verification_status: str | None = None
+    # The camera program (one request gives the Live Monitor everything)
+    camera_online: bool = False
+    camera_session_code: str | None = None   # the session the camera records now
 
 
 # ---------------------------------------------------------------------------
@@ -218,8 +222,12 @@ def live_state(
         .limit(1)
     ).first()
 
+    with camera_control.camera.lock:
+        camera_online = camera_control.camera.online()
+        active_id = camera_control.camera.active_session_id if camera_online else None
+
     if row is None:
-        return LiveState(has_session=False)
+        return LiveState(has_session=False, camera_online=camera_online)
 
     session, name = row
 
@@ -242,6 +250,9 @@ def live_state(
         identity_status=session.identity_status,
         status=session.status,
         started_at=session.started_at,
+        verification_status=session.verification_status,
+        camera_online=camera_online,
+        camera_session_code=session.session_code if active_id == session.session_id else None,
         last_event_at=last,
         seconds_since_last_event=(
             (datetime.now(timezone.utc) - last).total_seconds()

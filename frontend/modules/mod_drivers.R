@@ -105,21 +105,15 @@ drivers_server <- function(id, parent_session, tabs_id = "main_tabs") {
     drivers_overview <- reactive({
       input$refresh
       req(api_up())
-      drivers <- tryCatch(api_list_drivers(include_inactive = input$show_inactive,
-                                           search = input$search),
+      # One request for every driver's totals (was one statistics request per driver)
+      drivers <- tryCatch(api_drivers_overview(include_inactive = isTRUE(input$show_inactive),
+                                               search = input$search),
                           error = function(e) NULL)
       req(drivers)
       if (nrow(drivers) == 0) return(drivers)
-      info <- lapply(drivers$driver_id, function(d) {
-        s <- tryCatch(api_driver_statistics(d), error = function(e) NULL)
-        if (is.null(s)) return(c(NA, NA, NA))
-        last <- if (is.null(s$sessions)) NA else format(max(s$sessions$started_at), "%Y-%m-%d %H:%M")
-        c(s$total_sessions, format_duration(s$total_driving_seconds), last)
-      })
-      info <- do.call(rbind, info)
-      drivers$sessions <- as.integer(info[, 1])
-      drivers$driving_time <- info[, 2]
-      drivers$last_session <- info[, 3]
+      drivers$driving_time <- vapply(drivers$total_driving_seconds, format_duration, character(1))
+      last <- parse_api_time(drivers$last_session_at)
+      drivers$last_session <- ifelse(is.na(last), NA, format(last, "%Y-%m-%d %H:%M"))
       drivers
     })
 

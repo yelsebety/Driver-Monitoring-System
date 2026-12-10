@@ -1,8 +1,8 @@
-
 """Driver endpoints: create, list, view, edit and deactivate drivers.
 
     POST   /drivers               create a driver (Admin only)
     GET    /drivers               list drivers (authenticated users)
+    GET    /drivers/overview      all drivers with face-sample and session counts
     GET    /drivers/{driver_id}   one driver (authenticated users)
     PUT    /drivers/{driver_id}   edit a driver (Admin only)
     DELETE /drivers/{driver_id}  deactivate a driver (Admin only)
@@ -15,6 +15,7 @@ their sessions and statistics are kept.
 """
 
 import uuid
+from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func, or_, select
@@ -22,7 +23,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from backend.app.database import get_db
-from backend.app.models import Driver
+from backend.app.models import Driver, FaceEmbedding, MonitoringSession
 from backend.app.schemas import DriverCreate, DriverRead, DriverUpdate
 from backend.app.routers.auth import (
     require_admin,
@@ -136,6 +137,67 @@ def list_drivers(
     query = query.order_by(Driver.full_name)
 
     return db.execute(query).scalars().all()
+
+
+# -------------------------------------------------
+# ALL DRIVERS WITH COUNTS, IN ONE REQUEST (ADMIN AND OBSERVER)
+# Must stay above /{driver_id}, or "overview" is read as a driver id.
+# -------------------------------------------------
+
+class DriverOverview(DriverRead):
+    face_samples: int = 0          # active face embeddings
+    session_count: int = 0
+    total_driving_seconds: int = 0
+    last_session_at: datetime | None = None
+
+
+@router.get("/overview", response_model=list[DriverOverview])
+def drivers_overview(
+    include_inactive: bool = Query(True, description="Also show deactivated drivers"),
+    search: str | None = Query(None, description="Part of the name or email"),
+    db: Session = Depends(get_db),
+    current_user=Depends(require_authenticated_user),
+):
+    """Every driver with the number of face samples and sessions (the Admin
+    tab's list), computed by the database in one query instead of two
+    requests per driver."""
+
+    samples = (
+        select(FaceEmbedding.driver_id, func.count().label("n"))
+        .where(FaceEmbedding.is_active.is_(True))
+        .group_by(FaceEmbedding.driver_id)
+        .subquery()
+    )
+    sessions = (
+        select(MonitoringSession.driver_id,
+               func.count().label("n"),
+               func.coalesce(func.sum(MonitoringSession.duration_seconds), 0).label("seconds"),
+               func.max(MonitoringSession.started_at).label("last"))
+        .group_by(MonitoringSession.driver_id)
+        .subquery()
+    )
+    query = (
+        select(Driver, func.coalesce(samples.c.n, 0), func.coalesce(sessions.c.n, 0),
+               func.coalesce(sessions.c.seconds, 0), sessions.c.last)
+        .outerjoin(samples, samples.c.driver_id == Driver.driver_id)
+        .outerjoin(sessions, sessions.c.driver_id == Driver.driver_id)
+        .order_by(Driver.full_name)
+    )
+    if not include_inactive:
+        query = query.where(Driver.is_active.is_(True))
+    if search:
+        pattern = f"%{search.strip()}%"
+        query = query.where(or_(Driver.full_name.ilike(pattern), Driver.email.ilike(pattern)))
+
+    out = []
+    for driver, n_samples, n_sessions, seconds, last in db.execute(query).all():
+        item = DriverOverview.model_validate(driver)
+        item.face_samples = n_samples
+        item.session_count = n_sessions
+        item.total_driving_seconds = int(seconds or 0)
+        item.last_session_at = last
+        out.append(item)
+    return out
 
 
 # -------------------------------------------------

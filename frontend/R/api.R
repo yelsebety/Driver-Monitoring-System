@@ -113,10 +113,19 @@ api_get <- function(path, query = list(), timeout_seconds = 5) {
 
 # TRUE if the API answers, FALSE if not (never throws an error).
 # Useful for showing a green/red "API connected" badge in the dashboard.
-api_is_up <- function() {
-  ok <- tryCatch(api_get("health", timeout_seconds = 2)$status == "ok",
-                 error = function(e) FALSE)
-  isTRUE(ok)
+# Remembered for 10 seconds: every tab asks this often, one answer is enough.
+.api_up_cache <- new.env()
+api_is_up <- function(max_age_seconds = 10) {
+  now <- Sys.time()
+  if (!is.null(.api_up_cache$at) &&
+      as.numeric(difftime(now, .api_up_cache$at, units = "secs")) < max_age_seconds) {
+    return(.api_up_cache$ok)
+  }
+  ok <- isTRUE(tryCatch(api_get("health", timeout_seconds = 2)$status == "ok",
+                        error = function(e) FALSE))
+  .api_up_cache$ok <- ok
+  .api_up_cache$at <- now
+  ok
 }
 
 # Database status as seen by the API: database name, tables, Alembic migration.
@@ -504,17 +513,35 @@ verification_label <- function(x) {
   out
 }
 
-# Staff: what the Live Monitor should say at the top.
-# state = "live" (a session is running; session = its details), "waiting" (camera
-# connected, nobody driving), "offline" (camera program not running) or
-# "api_down" (FastAPI not reachable).
-api_live_status <- function() {
-  cam <- tryCatch(api_camera_status(), error = function(e) NULL)
-  if (is.null(cam)) return(list(state = "api_down"))
-  if (!isTRUE(cam$online)) return(list(state = "offline"))
-  if (is.null(cam$active_session_id)) return(list(state = "waiting"))
-  s <- tryCatch(api_get(paste0("sessions/", cam$active_session_id), timeout_seconds = 3),
-                error = function(e) NULL)
-  if (is.null(s)) return(list(state = "waiting"))
-  list(state = "live", session = s)
+# Staff: what the Live Monitor should say at the top, from GET /live/state.
+# state = "live" (session = the running session), "waiting" (camera connected,
+# nobody driving), "offline" (camera program not running) or "api_down".
+live_status_from <- function(st) {
+  if (is.null(st)) return(list(state = "api_down"))
+  if (!isTRUE(st$camera_online)) return(list(state = "offline"))
+  if (is.null(st$camera_session_code)) return(list(state = "waiting"))
+  list(state = "live",
+       session = list(session_code = st$session_code, driver_name = st$driver_name,
+                      started_at = st$started_at, identity_status = st$identity_status,
+                      verification_status = st$verification_status))
+}
+
+# Admin: every driver with the number of face samples and sessions, in one request
+api_drivers_overview <- function(include_inactive = TRUE, search = NULL) {
+  query <- list(include_inactive = tolower(as.character(include_inactive)))
+  if (!is.null(search) && nzchar(trimws(search))) query$search <- trimws(search)
+  res <- api_get("drivers/overview", query = query)
+  if (length(res) == 0) {
+    return(data.frame(driver_id = character(), full_name = character(), email = character(),
+                      is_active = logical(), face_samples = integer(), sessions = integer(),
+                      stringsAsFactors = FALSE))
+  }
+  d <- as.data.frame(res, stringsAsFactors = FALSE)
+  if (is.null(d$email)) d$email <- NA_character_
+  d$email[is.na(d$email)] <- ""
+  d$sessions <- as.integer(d$session_count)
+  d$face_samples <- as.integer(d$face_samples)
+  d$total_driving_seconds <- as.numeric(d$total_driving_seconds)
+  if (is.null(d$last_session_at)) d$last_session_at <- NA_character_
+  d
 }

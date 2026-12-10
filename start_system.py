@@ -51,23 +51,17 @@ def check_python_environment():
               "Activate it first if the packages are installed there.")
     print(f"  Python: {PYTHON}")
 
+    # Only checks that the packages are INSTALLED (find_spec), without loading
+    # them: importing ultralytics/torch just to check took 15-30 seconds.
     script = """
-import cv2
-import mediapipe
-import ultralytics
-import fastapi
-import uvicorn
-import yaml
-import pandas
-import sqlalchemy
-import psycopg
-import pydantic_settings
-import jwt
-import multipart
-import pwdlib
-import pgvector
-import email_validator
-
+import importlib.util, sys
+names = ["cv2", "mediapipe", "ultralytics", "fastapi", "uvicorn", "yaml", "pandas",
+         "sqlalchemy", "psycopg", "pydantic_settings", "jwt", "multipart", "pwdlib",
+         "pgvector", "email_validator", "httpx"]
+missing = [n for n in names if importlib.util.find_spec(n) is None]
+if missing:
+    print("Missing: " + ", ".join(missing), file=sys.stderr)
+    sys.exit(1)
 print("Python dependencies OK")
 """
 
@@ -105,15 +99,25 @@ with engine.connect() as connection:
 print("Configuration and database OK")
 """
 
-    result = subprocess.run(
+    # Runs in the background while the models and R are checked
+    # (connecting to Neon can take a few seconds when it was asleep).
+    return subprocess.Popen(
         [PYTHON, "-c", script],
         cwd=ROOT,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        timeout=30,
     )
 
-    if result.returncode != 0:
+
+def finish_database_check(check):
+    try:
+        check.communicate(timeout=45)
+    except subprocess.TimeoutExpired:
+        check.kill()
+        raise RuntimeError("The database did not answer within 45 seconds. Check your internet and .env.")
+
+    if check.returncode != 0:
         raise RuntimeError(
             "Configuration or database connection failed.\n"
             "Check your .env configuration and database availability.\n"
@@ -325,12 +329,6 @@ def start_api():
         "FastAPI",
     )
 
-    wait_for_http(
-        f"{API_URL}/health",
-        process,
-        "FastAPI",
-    )
-
     return process
 
 
@@ -354,13 +352,6 @@ def start_dashboard():
     process = start_process(
         [rscript, "-e", expression],
         "R Shiny dashboard",
-    )
-
-    wait_for_http(
-        DASHBOARD_URL,
-        process,
-        "Dashboard",
-        timeout=60,
     )
 
     return process
@@ -433,21 +424,29 @@ def main():
     print("=" * 55)
 
     try:
+        started = time.monotonic()
         check_python_environment()
-        check_configuration_and_database()
+        db_check = check_configuration_and_database()
         check_models()
         check_r_environment(args.rscript)
+        finish_database_check(db_check)
 
+        # The three programs start TOGETHER: the camera loads its models while
+        # the API and the dashboard start (it connects to the API by itself).
         print_step("Starting system components...")
 
-        start_api()
-        start_dashboard()
+        api = start_api()
+        dashboard = start_dashboard()
+        if not args.no_camera:
+            start_camera(args.driver)
+
+        if api is not None:
+            wait_for_http(f"{API_URL}/health", api, "FastAPI")
+        wait_for_http(DASHBOARD_URL, dashboard, "Dashboard", timeout=60)
 
         print_step("Opening dashboard...")
         webbrowser.open(DASHBOARD_URL)
-
-        if not args.no_camera:
-            start_camera(args.driver)
+        print(f"  Ready in {time.monotonic() - started:.0f} seconds.")
 
         print("\n" + "=" * 55)
         print("  DRIVER MONITORING SYSTEM IS RUNNING")

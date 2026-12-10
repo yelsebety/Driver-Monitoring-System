@@ -476,3 +476,24 @@ def test_only_the_right_roles_use_the_buttons(client, cam, admin, observer):
     assert client.get("/camera/command").status_code == 401
     assert client.get("/camera/command", headers=admin).status_code == 401
     assert client.get("/sessions/review", headers=observer).status_code == 403
+
+# ---------------------------------------------------------------- one-request views
+
+def test_drivers_overview_counts_in_one_request(client, admin, observer, two_drivers):
+    rows = client.get("/drivers/overview", headers=observer).json()
+    careful = next(r for r in rows if r["full_name"] == "Careful Driver")
+    assert careful["session_count"] == 3 and careful["face_samples"] == 0
+    assert client.get("/drivers/overview").status_code == 401
+
+
+def test_live_state_includes_the_camera(client, cam, admin, drivers_with_logins):
+    assert client.get("/live/state", headers=admin).json()["camera_online"] is False
+    cam.poll()
+    client.post("/me/session/start", headers=drivers_with_logins["d1_login"])
+    s = cam.start(cam.poll())
+    cam.poll()
+    live = client.get("/live/state", headers=admin).json()
+    assert live["camera_online"] is True
+    assert live["camera_session_code"] == s["session_code"] == live["session_code"]
+    assert live["verification_status"] == "pending"
+    cam.stop()

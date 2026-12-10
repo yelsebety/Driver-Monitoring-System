@@ -115,17 +115,9 @@ admin_server <- function(id) {
       input$refresh
       changed()
       req(api_up())
-      d <- tryCatch(api_list_drivers(include_inactive = TRUE), error = function(e) NULL)
+      # One request for all drivers with their counts (was 2 requests per driver)
+      d <- tryCatch(api_drivers_overview(include_inactive = TRUE), error = function(e) NULL)
       req(d)
-      if (nrow(d) == 0) return(d)
-      d$face_samples <- vapply(d$driver_id, function(id) {
-        s <- tryCatch(api_driver_face_samples(id), error = function(e) NULL)
-        if (is.null(s)) 0L else nrow(s)
-      }, integer(1))
-      d$sessions <- vapply(d$driver_id, function(id) {
-        s <- tryCatch(api_list_sessions(driver_id = id), error = function(e) NULL)
-        if (is.null(s)) 0L else nrow(s)
-      }, integer(1))
       d
     })
 

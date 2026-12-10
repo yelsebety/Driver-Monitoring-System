@@ -311,33 +311,40 @@ server <- function(input, output, session) {
   # Admins and observers see all drivers' data; drivers only their own
   is_staff <- reactive(!is.null(user()) && user()$role %in% c("admin", "observer"))
 
-  # The Drivers / Driver Dashboard / Admin / My dashboard parts start after the first login
+  # Each part starts the first time its tab is opened (not all at login), so
+  # logging in only loads the first tab. My dashboard starts at a driver's login.
   started <- new.env()
   observeEvent(user(), {
-    u <- user()
-    if (identical(u$role, "driver")) {
-      if (is.null(started$me)) {
-        my_dashboard_server("me")                            # frontend/modules/mod_my_dashboard.R
-        started$me <- TRUE
-      }
-      return()
+    if (identical(user()$role, "driver") && is.null(started$me)) {
+      my_dashboard_server("me")                              # frontend/modules/mod_my_dashboard.R
+      started$me <- TRUE
     }
-    if (is.null(started$drivers)) {
-      drivers_server("drv", parent_session = session)      # frontend/modules/mod_drivers.R
-      leaderboard_server("lb")                               # frontend/modules/mod_leaderboard.R
+  })
+  observeEvent(input$main_tabs, {
+    req(is_staff())
+    tab <- input$main_tabs
+    if (tab %in% c("drivers", "driver_dashboard") && is.null(started$drivers)) {
+      drivers_server("drv", parent_session = session)        # frontend/modules/mod_drivers.R
       started$drivers <- TRUE
     }
-    if (identical(u$role, "admin") && is.null(started$admin)) {
-      admin_server("adm")                                    # frontend/modules/mod_admin.R
+    if (tab == "leaderboard" && is.null(started$lb)) {
+      leaderboard_server("lb")                                 # frontend/modules/mod_leaderboard.R
+      started$lb <- TRUE
+    }
+    if (tab == "admin" && identical(user()$role, "admin") && is.null(started$admin)) {
+      admin_server("adm")                                      # frontend/modules/mod_admin.R
       started$admin <- TRUE
     }
+    if (tab %in% c("Overview", "Statistics", "Session Explorer")) data_needed(TRUE)
   })
 
   # All session data; reloaded by the button or after re-running statistics
   reload <- reactiveVal(0)
   observeEvent(input$ov_reload, reload(reload() + 1))
+  # All events are loaded only once a tab that needs them is opened
+  data_needed <- reactiveVal(FALSE)
   all_data <- reactive({
-    req(is_staff())                  # nothing is loaded before login, nor for drivers
+    req(is_staff(), data_needed())   # nothing is loaded before login, nor for drivers
     reload()
     load_sessions_safe()
   })
@@ -372,9 +379,9 @@ server <- function(input, output, session) {
   # Asked every second, but the cards and the table only redraw when NEW events
   # arrived (about every 3 s). Redrawing every second made the Recent events
   # table blink empty: with the online database each redraw is slower than a second.
-  load_live <- function() {
-    st <- tryCatch(api_get("live/state", query = list(recent = 30), timeout_seconds = 2),
-                   error = function(e) NULL)
+  # One request per second (GET /live/state also says whether the camera is
+  # online and which session it records), and only while this tab is open.
+  load_live <- function(st) {
     if (!is.null(st)) {
       if (!isTRUE(st$has_session) || length(st$recent_events) == 0) return(NULL)
       ev <- as.data.frame(st$recent_events, stringsAsFactors = FALSE)   # newest first
@@ -410,10 +417,15 @@ server <- function(input, output, session) {
 
   live_data <- reactiveVal(NULL)       # changes only when new events arrived
   live_age <- reactiveVal(Inf)         # seconds since the newest event (ticks)
+  live_status <- reactiveVal(NULL)     # LIVE / waiting / camera not connected / API down
   observe({
-    req(is_staff())
+    req(is_staff(), identical(input$main_tabs, "Live Monitor"))
     invalidateLater(1000)
-    ld <- load_live()
+    st <- tryCatch(api_get("live/state", query = list(recent = 30), timeout_seconds = 3),
+                   error = function(e) NULL)
+    status <- live_status_from(st)
+    if (!identical(status, isolate(live_status()))) live_status(status)
+    ld <- load_live(st)
     live_age(if (is.null(ld)) Inf else ld$age)
     old <- isolate(live_data())
     same <- !is.null(ld) && !is.null(old) &&
@@ -424,14 +436,6 @@ server <- function(input, output, session) {
   # The camera sends events every ~3 s, so data up to 10 s old still counts as live
   LIVE_MAX_AGE <- 10
 
-  # Is a session running right now? (camera status from the API, every 2 s)
-  live_status <- reactiveVal(NULL)
-  observe({
-    req(is_staff())
-    invalidateLater(2000)
-    new <- api_live_status()
-    if (!identical(new, isolate(live_status()))) live_status(new)
-  })
   is_live <- reactive(identical(live_status()$state, "live"))
 
   output$live_status <- renderUI({
