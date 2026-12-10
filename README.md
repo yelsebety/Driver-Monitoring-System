@@ -1,141 +1,121 @@
 # Driver Monitoring System (DMS)
 
-An AI-powered Driver Monitoring System that detects potentially unsafe driving behaviors, recognizes registered drivers, records driving sessions, and provides performance analytics through a web dashboard.
+An AI-powered Driver Monitoring System that detects potentially unsafe driving behaviors, verifies who is driving, records driving sessions, and provides statistics and driving scores through a web dashboard.
 
 ## Overview
 
-The Driver Monitoring System uses computer vision and machine learning to monitor driver behavior in real time. It identifies behaviors associated with unsafe driving, records monitoring sessions, and makes the collected information available through a centralized backend and interactive dashboard.
+The Driver Monitoring System uses computer vision to monitor a driver in real time. It detects behaviors associated with unsafe driving, records every monitoring session in a PostgreSQL database, and makes the data available to administrators, observers and the drivers themselves through an R Shiny dashboard.
 
-The system also supports driver registration, facial recognition enrollment, individual driver accounts, session history, and driving score comparisons.
+A driver logs in to the dashboard and presses **Start session**. The camera then monitors the driver, checks that the face in the seat belongs to the logged-in driver, and records what happens until the driver presses **End session**.
 
 ## Key Features
 
 ### Real-Time Driver Monitoring
-- Detects drowsiness and distraction.
-- Detects mobile phone usage.
-- Detects eating and drinking.
-- Monitors head pose and eye-related indicators.
-- Provides visual and audio alerts.
-- Records behavior events during monitoring sessions.
+- Detects drowsiness (eyes closed for 1.5 seconds or more, using the Eye Aspect Ratio).
+- Detects distraction (head turned away or face missing).
+- Detects mobile phone use, eating and drinking (YOLOv8 object detection).
+- Estimates head pose.
+- Gives visual and audio alerts.
+- Records a behavior event about once per second, and immediately when the behavior changes.
 
-### Driver Recognition
-- Registers drivers through an administrative interface.
-- Supports facial enrollment using uploaded photographs.
-- Generates 128-dimensional face embeddings using OpenCV SFace.
-- Recognizes registered drivers during monitoring.
-- Supports unknown-driver sessions and manual identity assignment.
+### Driver Sessions (Start / End)
+- The camera program waits until a driver logs in and presses **Start session** in *My dashboard*.
+- The session is saved for the logged-in driver from the first second.
+- A session ends when:
+  - the driver presses **End session**,
+  - nobody is in front of the camera for **15 seconds**, or
+  - **another enrolled driver** is seen in the seat for **10 seconds** in a row (end reason `driver_changed`).
+- After a session ends, the camera waits for the next driver.
+- There is one camera, so one session runs at a time. Another driver's Start shows "The camera is busy".
 
-### Automatic Session Management
-- Waits in standby mode until a driver is detected.
-- Starts a session after a three-second face-presence period.
-- Automatically ends a session after ten seconds without a detected face.
-- Returns to standby mode for the next driver.
-- Associates recognized drivers with their monitoring sessions.
+### Face Verification
+- Drivers are enrolled from photos in the Admin tab, with their recorded consent.
+- Each photo becomes a 128-number face embedding (OpenCV YuNet + SFace); the photo itself is not stored.
+- During a session the camera compares the face in the seat with every enrolled driver. After 5 matches in a row (about 3 seconds):
+  - **verified**: the face is the logged-in driver;
+  - **mismatch**: the face is another enrolled driver;
+  - **not verified**: no enrolled driver matched within 30 seconds.
+- Sessions that are not verified get **no driving score** until an admin decides who drove (*Admin → Sessions to review*).
 
 ### Web Dashboard
-- Live monitoring information.
-- Driver and session management.
-- Individual driver statistics.
-- Session history and behavior-event details.
-- Driving score comparisons and leaderboard.
-- Administrative management of login accounts and driver enrollment.
+- **Live Monitor**: shows whether a session is live (driver, face check, running time), the current behavior, and the recent risky events.
+- **Overview, Statistics, Session Explorer**: charts, statistical tests and session details.
+- **Drivers and Driver Dashboard**: each driver's sessions, behaviors and driving score.
+- **Leaderboard**: driver scores with 95% confidence intervals, ranks, and tests of whether drivers really differ.
+- **Admin**: drivers, face enrollment, driver logins and other accounts, unknown sessions, and sessions to review.
+- **My dashboard** (drivers): the Start / End buttons, the driver's own profile, sessions, statistics, score and rank.
 
 ### Authentication and Access Control
 
-The system supports three account roles:
-
-| Role | Capabilities |
+| Role | What they can do |
 |---|---|
-| Admin | Manage drivers, accounts, face enrollment, and monitoring data |
-| Observer | View monitoring data, statistics, and leaderboard |
-| Driver | Access personal profile, statistics, session events, and ranking |
+| Admin | Everything, including drivers, face enrollment, login accounts and session reviews |
+| Observer | Every tab except Admin; reads all monitoring data, no changes |
+| Driver | Only *My dashboard*: start and end their own sessions, and see only their own data and rank |
 
-Driver accounts can only access their own information.
+The server enforces these rules: a driver can never read another driver's data, and the rank shows only the driver's own place ("#2 of 3 drivers"), never other names.
 
 ## System Architecture
 
-The application consists of three main components:
+The system has three programs that talk to each other only through the FastAPI backend:
 
-1. **Computer Vision Engine:** Processes camera input, detects driver behaviors, performs facial recognition, and manages monitoring sessions.
-2. **FastAPI Backend:** Handles authentication, database operations, face embeddings, session management, behavior events, and scoring.
-3. **R Shiny Frontend:** Provides the administrative interface, live dashboard, driver dashboards, session history, and analytics.
-
-The frontend communicates with the backend through REST API endpoints. It does not connect directly to the database.
+1. **Camera program** (`backend/main.py`): reads the camera, detects behaviors, checks the face, and sends sessions and events to the API. It asks the API about once a second whether a driver pressed Start or End.
+2. **FastAPI backend** (`backend/app/`): logins, roles, drivers, sessions, events, face embeddings, scores and the Start / End requests.
+3. **R Shiny dashboard** (`frontend/`): every page of the web interface.
 
 ```text
-             Camera Input
-                  |
-                  v
-       Computer Vision Engine
-       - Face Detection
-       - Face Recognition
-       - Behavior Detection
-       - Session Management
-                  |
-                  v
-             FastAPI Backend
-       - Authentication
-       - Driver Management
-       - Session Management
-       - Behavior Events
-       - Scoring & Analytics
-                  |
-                  v
-          PostgreSQL Database
-                  |
-                  v
-             R Shiny Frontend
-       - Admin Dashboard
-       - Observer Dashboard
-       - Driver Dashboard
-       - Statistics & History
+   Driver's browser                  Admin / observer browser
+   (My dashboard: Start / End)       (Live Monitor, statistics, Admin)
+              \                         /
+               v                       v
+             R Shiny dashboard (frontend/)
+                          |
+                          | HTTP (JWT login token)
+                          v
+               FastAPI backend (backend/app/)  <---- HTTP (camera key) ----  Camera program
+                          |                                                  (backend/main.py)
+                          | SQLAlchemy                                       - behavior detection
+                          v                                                  - face verification
+              PostgreSQL + pgvector (Neon)                                   - CSV backup copy
 ```
 
 ## Technology Stack
 
 | Component | Technologies |
 |---|---|
-| Programming Language | Python |
-| Computer Vision | OpenCV, MediaPipe |
-| Object Detection | YOLOv8 |
-| Face Recognition | OpenCV YuNet and SFace |
-| Backend | FastAPI |
-| ORM | SQLAlchemy |
-| Database | PostgreSQL with pgvector |
-| Database Migrations | Alembic |
-| Frontend | R Shiny |
-| Data Analysis | R, Pandas |
-| Authentication | JWT, Argon2 password hashing |
+| Computer vision | OpenCV, MediaPipe Face Landmarker, YOLOv8 (Ultralytics) |
+| Face recognition | OpenCV YuNet (detection) and SFace (128-number embeddings) |
+| Backend | Python, FastAPI, Pydantic, SQLAlchemy, Alembic |
+| Database | PostgreSQL with pgvector (Neon) |
+| Frontend | R Shiny, httr2, ggplot2, DT |
+| Statistics | R (chi-square, Poisson GLM, Kruskal-Wallis, Welch ANOVA, Wilcoxon) |
+| Security | JWT logins, Argon2 password hashing, a separate camera API key |
 | Testing | Pytest |
 
 ## Database Design
 
-The system uses PostgreSQL with five main tables:
-
 | Table | Purpose |
 |---|---|
-| `drivers` | Registered driver profiles |
-| `face_embeddings` | Facial recognition embeddings |
-| `sessions` | Individual monitoring sessions |
-| `behavior_events` | Detected behaviors and event information |
-| `users` | Login accounts and access roles |
+| `drivers` | Driver profiles, including the date of face-data consent |
+| `face_embeddings` | Face embeddings used for recognition |
+| `sessions` | Monitoring sessions: driver, start and end, end reason, face-check result |
+| `behavior_events` | The behavior recorded about once per second during a session |
+| `users` | Login accounts (admin, observer, driver); a driver login is linked to one driver |
 
-### Main Relationships
+- Session codes (`S36`, `S37`, ...) come from a database counter, so every session gets the next number. The camera names its CSV backup the same way.
+- Tables change only through Alembic migrations (`backend/migrations/versions/`), never by hand in the database.
 
-- One driver can have multiple face embeddings.
-- One driver can have multiple monitoring sessions.
-- One session can contain multiple behavior events.
-- A driver can have one associated login account.
-
-Facial embeddings are stored separately from driver profile information.
+See the [Interface Contract](docs/interface_contract.md) for every field.
 
 ## Driving Score
 
-Each completed session receives a score between 0 and 100, provided it contains at least 30 behavior events.
+Each finished session of at least 30 events (about 30 seconds) gets a score from 0 to 100:
 
-The score is calculated using the frequency of detected behaviors and their assigned risk weights.
+```text
+score = 100 x (1 - sum of (weight x share of the session spent in that behavior)), never below 0
+```
 
-| Behavior | Risk Weight |
+| Behavior | Weight |
 |---|---:|
 | Drowsy | 3.0 |
 | Using Phone | 2.0 |
@@ -144,11 +124,13 @@ The score is calculated using the frequency of detected behaviors and their assi
 | Drinking | 1.0 |
 | Normal | 0.0 |
 
-The driver's overall score is the mean of their scored sessions.
+For example, 10% of a session spent drowsy gives a score of 70.
 
-The system also calculates a 95% confidence interval using the t-distribution. A driver needs at least three scored sessions to appear in the ranked leaderboard.
+- A driver's score is the mean of their session scores, with a 95% confidence interval (t distribution).
+- A driver is ranked after 3 scored sessions.
+- Sessions whose face check failed (mismatch or not verified) are not scored until an admin reviews them.
 
-See [Scoring Methodology](docs/scoring.md) for further details.
+See [Scoring Methodology](docs/scoring.md) for details.
 
 ## Getting Started
 
@@ -156,154 +138,208 @@ See [Scoring Methodology](docs/scoring.md) for further details.
 
 - Windows 10/11
 - Python 3.12
-- R and Rscript
-- PostgreSQL database with pgvector support
-- A working camera
+- R (4.x)
+- A PostgreSQL database with pgvector (the project uses Neon)
+- A webcam
 - Git
 
-### 1. Clone the Repository
+### 1. Clone the repository
 
 ```powershell
 git clone https://github.com/yelsebety/Driver-Monitoring-System.git
 cd Driver-Monitoring-System
 ```
 
-### 2. Create and Activate a Virtual Environment
+### 2. Create and activate a virtual environment
 
 ```powershell
 python -m venv venv
 .\venv\Scripts\Activate.ps1
 ```
 
-### 3. Install Python Dependencies
+Any name or location works (for example `..\driverenv`). The launcher uses whichever environment is active, or the project's `venv` folder if none is.
+
+### 3. Install the Python packages
 
 ```powershell
 python -m pip install -r requirements.txt
 ```
 
-### 4. Configure Environment Variables
+### 4. Create the `.env` file
 
-Create a local `.env` file using `.env.example` as a reference.
+Copy `.env.example` to `.env` and fill in:
 
-Configure the required database connection and application secrets.
+| Variable | What it is |
+|---|---|
+| `DATABASE_URL` | The PostgreSQL connection string (Neon: *Connect* → copy the connection string) |
+| `DATABASE_URL_POOLED` | Optional: Neon's pooled connection string (not used by the code yet) |
+| `JWT_SECRET_KEY` | A random secret of at least 32 characters, used to sign logins |
+| `ACCESS_TOKEN_EXPIRE_MINUTES` | Optional: how long a login lasts in minutes (default `30`) |
+| `CAMERA_API_KEY` | A random secret of at least 32 characters, shared by the API and the camera program |
 
-**Important:** Never commit your `.env` file or expose database credentials, JWT secrets, or camera API keys.
+**Never commit `.env`.** It is listed in `.gitignore`.
 
-### 5. Configure the Database
+### 5. Create or update the database tables
 
-Configure your PostgreSQL connection and ensure that the required database migrations have been applied.
-
-The application uses Alembic for database schema management. Do not initialize or recreate an existing database without reviewing its migration state.
-
-### 6. Install R Dependencies
-
-Install the R packages required by the frontend:
-
-```r
-install.packages(c(
-  "shiny",
-  "dplyr",
-  "ggplot2",
-  "DT",
-  "httr2",
-  "jsonlite",
-  "websocket"
-))
+```powershell
+alembic upgrade head
+alembic check
 ```
 
-## Running the Application
+`alembic check` should print `No new upgrade operations detected.` Run `alembic upgrade head` again after every `git pull` that adds a migration.
 
-The project includes a one-click launcher that performs environment checks and starts the application components.
+### 6. Create the first admin account
 
-From the project root:
+```powershell
+python -m backend.create_admin
+```
+
+All other accounts (observers and driver logins) are created from the dashboard's Admin tab.
+
+### 7. Get the face model files
+
+Two face models are not stored in git because of their size. Download them from the OpenCV model zoo into the `models` folder:
+
+| File | Download page |
+|---|---|
+| `face_detection_yunet_2023mar.onnx` | [opencv_zoo / face_detection_yunet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet) |
+| `face_recognition_sface_2021dec.onnx` | [opencv_zoo / face_recognition_sface](https://github.com/opencv/opencv_zoo/tree/main/models/face_recognition_sface) |
+
+`models/face_landmarker.task` is already in the repository. The YOLO model `yolov8s.pt` downloads by itself the first time the camera program runs, if it is missing.
+
+### 8. Install the R packages
+
+In R:
+
+```r
+install.packages(c("shiny", "dplyr", "ggplot2", "DT", "httr2", "curl", "jsonlite"))
+```
+
+## Running the System
+
+From the project folder, with the virtual environment active:
 
 ```powershell
 python start_system.py
 ```
 
-The launcher:
-- Checks the Python environment and required dependencies.
-- Validates configuration and database connectivity.
-- Checks required computer vision models.
-- Starts the FastAPI backend.
-- Starts the R Shiny frontend.
-- Opens the dashboard in your browser.
-- Starts the camera monitoring engine.
-- Shuts down processes launched by the script when interrupted with `Ctrl+C`.
+The launcher checks the environment, the `.env` file, the database, the model files and R, then starts:
 
-To start the backend and dashboard without opening the camera:
+- the **FastAPI backend** at `http://127.0.0.1:8000`;
+- the **dashboard** at `http://127.0.0.1:3838`, which opens in your browser;
+- the **camera program**, which waits for a driver.
+
+**Ctrl + C** in the terminal stops all three.
+
+| Option | What it does |
+|---|---|
+| `--no-camera` | Starts only the API and the dashboard |
+| `--driver "Name"` | For testing: starts one session right away for that driver, without the Start button |
+| `--rscript "C:\...\Rscript.exe"` | Uses this R if it is not found automatically |
+
+### A monitoring session, step by step
+
+1. The admin creates the driver and enrolls their face from photos (*Admin* → click the driver → *Enroll from photos*), then creates the driver's login in the same panel.
+2. The driver logs in and presses **Start session** in *My dashboard*. Within a few seconds the card shows **Face verified**.
+3. The driver drives. Risky behavior triggers an alert and is recorded.
+4. The driver presses **End session**. The session, its score and its rank appear in *My dashboard*.
+
+To watch a session live on the same computer, open a **second browser tab**, log in as admin or observer, and open **Live Monitor**. Each tab has its own login.
+
+In the camera window, **c** calibrates the head pose (look straight ahead) and **q** closes the camera program.
+
+## Statistics
+
+The statistical analysis reads the sessions from the database through the API:
 
 ```powershell
-python start_system.py --no-camera
+Rscript scripts/run_statistics.R
 ```
+
+It asks for a dashboard email and password (admin or observer), or uses `DMS_EMAIL` and `DMS_PASSWORD` if they are set. It writes its results to `analysis/output/`, including `statistics_summary.txt`:
+
+- chi-square tests of how often each risky behavior occurs, overall and by session;
+- a Poisson model of the rate of risky events per minute;
+- a driver comparison of the driving scores: Kruskal-Wallis, Welch ANOVA, and pairwise Wilcoxon tests with Holm correction.
+
+The dashboard's **Statistics** tab shows the same results and can re-run the script. `scripts/run_evaluation.R` compares the detections with hand-labeled ground truth (`data/ground_truth.csv`).
+
+If `Rscript` is not recognized in the terminal, use its full path, for example `& "C:\Program Files\R\R-4.4.1\bin\Rscript.exe" scripts/run_statistics.R`.
 
 ## API Documentation
 
-FastAPI automatically provides interactive API documentation.
-
-Once the backend is running, visit:
+While the backend runs:
 
 - Swagger UI: `http://127.0.0.1:8000/docs`
 - ReDoc: `http://127.0.0.1:8000/redoc`
 - Health check: `http://127.0.0.1:8000/health`
 
-For the full endpoint reference, see [API Documentation](docs/api.md).
+The full reference is in [API Documentation](docs/api.md).
 
 ## Testing
 
-The project uses Pytest for automated testing.
-
-Run the test suite:
-
 ```powershell
-python -m pytest -v
+python -m pytest
 ```
 
-API tests require a separate test database configured through the `TEST_DATABASE_URL` environment variable.
+| Test file | What it checks |
+|---|---|
+| `test_ear.py` | Eye Aspect Ratio, blinks and drowsiness timing |
+| `test_head_pose.py` | Head angles and Forward / Side / Down |
+| `test_behavior_alerts.py` | Behavior priorities, object timers, alerts and cooldown |
+| `test_scoring.py` | Session score, confidence interval and ranking |
+| `test_identity_verifier.py` | The face check: verified, mismatch, not verified, driver changed |
+| `test_api.py` | The API end to end: logins, roles, camera key, sessions, Start / End, reviews, session codes |
 
-**Never point the automated test suite at the production database.**
+`test_api.py` needs its **own empty database**, for example a new database called `dms_test` in the Neon project:
+
+```powershell
+$env:TEST_DATABASE_URL = "postgresql://...neon.tech/dms_test?sslmode=require"
+python -m pytest
+```
+
+Without `TEST_DATABASE_URL` the API tests are skipped. The tests refuse to run on a database that already holds the project's real tables.
 
 ## Privacy and Security
 
-- Passwords are stored as hashes, not plaintext.
-- API access is protected by JWT authentication and role-based authorization.
-- Camera-service endpoints require a separate API key.
-- Drivers can only access their own personal monitoring data.
-- Facial embeddings are stored separately from driver profiles.
-- Uploaded enrollment photographs are processed to generate embeddings; the photo enrollment endpoint does not store the raw photographs.
-
-Facial recognition data is biometric information. Enrollment should only take place with appropriate consent and secure handling of the database and backups.
-
-## Current Project Status
-
-The system includes real-time monitoring, automatic session management, facial recognition integration, database-backed driver management, authentication, dashboards, and automated tests.
-
-Further work includes expanded real-world evaluation, performance assessment, documentation, and deployment preparation.
+- Passwords are stored only as Argon2 hashes.
+- Every request needs a login token (JWT), and each role sees only what it is allowed to.
+- The camera program uses its own API key, separate from user logins.
+- Drivers can only read their own data.
+- Face photos are turned into embeddings and are not stored; enrollment requires the driver's recorded consent.
+- Face embeddings are biometric data: protect the database and its backups accordingly.
 
 ## Repository Structure
 
 ```text
 Driver-Monitoring-System/
-│
-├── analysis/                 # Analysis scripts and generated results
+├── analysis/output/          # Results of the statistics scripts
 ├── backend/
-│   ├── app/                  # FastAPI application, routers, models and schemas
-│   └── core/                 # Computer vision and detection components
-├── data/
-│   └── sessions/              # Monitoring session data
-├── docs/                     # Project documentation
-├── frontend/                 # R Shiny application
-├── models/                   # Computer vision model files
-├── scripts/                  # Utility and evaluation scripts
+│   ├── app/                  # FastAPI: routers, models, schemas, scoring, face enrollment
+│   ├── core/                 # Camera, face mesh, EAR, head pose, objects, behaviors,
+│   │                         #   alerts, face recognition, face verification
+│   ├── migrations/           # Alembic database migrations
+│   ├── storage/              # CSV backup, API logger, link to the Start / End buttons
+│   ├── utils/                # Small helpers
+│   ├── create_admin.py       # Creates the first admin account
+│   └── main.py               # The camera program
+├── data/                     # Session CSV backups and hand-labeled ground truth
+├── docs/                     # API reference, interface contract, scoring, task board
+├── frontend/
+│   ├── R/                    # API client and data loading
+│   ├── modules/              # Drivers, My dashboard, Admin, Leaderboard
+│   ├── utils/                # Data loading and evaluation helpers
+│   └── app.R                 # The dashboard
+├── models/                   # Model files (see step 7)
+├── scripts/                  # Statistics, evaluation and import scripts
 ├── tests/                    # Automated tests
-│
-├── start_system.py            # One-click application launcher
-├── config.yaml                # Monitoring configuration
-├── requirements.txt           # Python dependencies
-├── alembic.ini                # Database migration configuration
+├── start_system.py           # One-command launcher
+├── config.yaml               # Detection thresholds and settings
+├── requirements.txt          # Python packages
+├── alembic.ini               # Migration settings
 └── README.md
 ```
 
 ## Disclaimer
 
-This project is intended for educational and research purposes. Its behavior classifications and driving scores should not be treated as a certified assessment of driver safety or as a replacement for professional driver-monitoring systems.
+This project is for education and research. Its behavior classifications and driving scores are not a certified assessment of driver safety and do not replace professional driver-monitoring systems.

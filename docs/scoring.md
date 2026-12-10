@@ -117,7 +117,10 @@ The implementation uses the following minimum requirements:
 |---|---|
 | Fewer than 30 behavior events | No score |
 | Session status is `running` | No score |
-| At least 30 events and session is not running | Score calculated |
+| Face check `mismatch`, `not_verified`, or never completed (`pending`) | No score, until an admin reviews it |
+| At least 30 events, not running, and face check `verified`, `reviewed`, or not applicable | Score calculated |
+
+Sessions started by a driver's login are checked by the camera: the face in the seat must be the logged-in driver. A session driven by someone else, or by nobody the system knows, would otherwise change the wrong driver's score and rank. An admin can review such a session (*Admin → Sessions to review*) and give it to the right driver; it is then scored for that driver. Older sessions without a login have no face check and are scored as before.
 
 The minimum event threshold is defined by:
 

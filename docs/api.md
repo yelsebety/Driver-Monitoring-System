@@ -12,6 +12,7 @@ The API is responsible for:
 - Monitoring session creation and management.
 - Behavior-event ingestion and retrieval.
 - Driver statistics and driving scores.
+- The drivers' Start / End buttons, the camera's commands, and the face check.
 - Administrative account management.
 
 **Base URL (local development):**
@@ -45,7 +46,7 @@ The system supports three roles:
 |---|---|
 | `admin` | Manages drivers, accounts, face enrollment, and administrative operations |
 | `observer` | Views monitoring information, sessions, statistics, and leaderboard |
-| `driver` | Accesses personal profile, statistics, session events, and ranking |
+| `driver` | Starts and ends their own sessions; accesses their own profile, statistics, session events, and ranking |
 
 ### Access Control
 
@@ -60,6 +61,10 @@ The system supports three roles:
 | Driver statistics | Yes | Yes | Personal data only | No |
 | Leaderboard | Yes | Yes | No | No |
 | Personal ranking | No | No | Yes | No |
+| Start / End own session | No | No | Yes | No |
+| Camera commands and face-check reports | No | No | No | Yes |
+| Camera status (Live Monitor) | Yes | Yes | No | No |
+| Review of flagged sessions | Yes | No | No | No |
 | User account administration | Yes | No | No | No |
 
 The camera service authenticates using a separate API key sent in the `X-Camera-API-Key` header rather than a user JWT.
@@ -281,11 +286,9 @@ Creates a new monitoring session.
 
 ```json
 {
-  "identity_status": "recognized",
+  "identity_status": "login",
   "driver_id": "00000000-0000-0000-0000-000000000000",
-  "recognition_score": 0.75,
-  "started_at": "2026-11-29T22:30:00+02:00",
-  "session_code": "S22"
+  "started_at": "2026-11-29T22:30:00+02:00"
 }
 ```
 
@@ -293,15 +296,15 @@ Fields:
 
 | Field | Description |
 |---|---|
-| `identity_status` | `recognized`, `unknown`, or `manual` |
-| `driver_id` | Required for recognized/manual identities; null for unknown |
+| `identity_status` | `login` (a driver pressed Start), `recognized`, `manual`, or `unknown` |
+| `driver_id` | Required for every identity except `unknown` |
 | `recognition_score` | Optional recognition score between -1 and 1 |
 | `started_at` | Optional timezone-aware timestamp |
-| `session_code` | Optional session identifier, such as `S22` |
+| `session_code` | Leave empty: the database counter gives the next code (`S36`, `S37`, ...). Only the CSV import script sends a code (`S` + 2-4 digits), and only if it is still free |
 
-If the start timestamp is omitted, the server uses its current time. If the session code is omitted, the backend generates the next available code.
+If the start timestamp is omitted, the server uses its current time.
 
-The new session has a running status.
+The new session has a running status. A `login` session also starts with `verification_status = "pending"` until the camera reports its face check.
 
 ### PATCH `/sessions/{session_id}/identity`
 
@@ -387,6 +390,7 @@ Supported termination reasons:
 - `face_missing_timeout`
 - `camera_failure`
 - `system_interruption`
+- `driver_changed` (another enrolled driver took the seat)
 - `other`
 
 The end timestamp is optional; if omitted, the server uses its current time.
@@ -656,7 +660,93 @@ The password must contain between 8 and 128 characters.
 
 The endpoint returns `204 No Content` after a successful update.
 
-## 11. General and Health Endpoints
+## 11. Driver Sessions (Start / End) and Face Check
+
+Router: `backend/app/routers/camera_control.py`
+
+The dashboard cannot open the camera, so a driver's Start and End go through the API: the driver's request waits in the API, and the camera program picks it up within a second. The camera's state (online, active session, waiting request) is kept in the API's memory; after an API restart the camera reports itself again within a second.
+
+### GET `/camera/command`
+
+**Access:** Camera API key.
+
+**Query parameter:** `active_session_id`, the session the camera is recording now (empty when waiting).
+
+Called by the camera program about once a second. Each call marks the camera as online. Returns:
+
+```json
+{"action": "start", "driver_id": "…", "driver_name": "Ali Ahmed", "session_id": null}
+```
+
+`action` is `none`, `start` (create a `login` session for this driver), or `stop` (end this `session_id`). A request is returned once. A Start that the camera does not pick up within 30 seconds is dropped. The camera counts as offline after 5 seconds without a call.
+
+### GET `/camera/status`
+
+**Access:** Admin, Observer.
+
+Returns `online`, `seconds_since_seen`, `active_session_id` and `pending_action`. The Live Monitor uses it for its LIVE / waiting / camera-not-connected line.
+
+### GET `/me/session`
+
+**Access:** Driver.
+
+The driver's Start / End card:
+
+| Field | Description |
+|---|---|
+| `camera_online` | The camera program is connected |
+| `camera_busy` | Another driver's session is running or starting |
+| `state` | `idle`, `starting`, `running`, or `stopping` |
+| `session` | The driver's running session, with its `verification_status` |
+| `message` | A sentence to show the driver |
+
+### POST `/me/session/start`
+
+**Access:** Driver.
+
+Asks the camera to start a session for the logged-in driver. Returns `202` with the new state (`starting`). Returns `409` when the camera is not connected or is busy.
+
+### POST `/me/session/stop`
+
+**Access:** Driver.
+
+Asks the camera to end the driver's running session (`202`, state `stopping`). Cancels a Start that the camera has not picked up yet. If the camera program is gone, the API closes the driver's running session itself as `interrupted` (`system_interruption`).
+
+### PATCH `/sessions/{session_id}/verification`
+
+**Access:** Camera API key.
+
+The camera reports the face check of a `login` session.
+
+```json
+{"verification_status": "mismatch", "observed_driver_id": "…", "recognition_score": 0.71}
+```
+
+| `verification_status` | Meaning |
+|---|---|
+| `verified` | The face is the logged-in driver |
+| `mismatch` | The face is another enrolled driver; `observed_driver_id` is required |
+| `not_verified` | No enrolled driver matched within 30 seconds, or no faces are enrolled |
+
+Returns `409` for sessions that were not started with a login, or that an admin already reviewed.
+
+### GET `/sessions/review`
+
+**Access:** Admin.
+
+Finished sessions whose face check was `mismatch`, `not_verified`, or never completed (`pending`), newest first. Each item includes `driver_name` (the logged-in driver) and `observed_driver_name`.
+
+### PATCH `/sessions/{session_id}/review`
+
+**Access:** Admin.
+
+```json
+{"driver_id": "…"}
+```
+
+The admin decides who drove: the session moves to that active driver and becomes `reviewed`, so it counts in that driver's score.
+
+## 12. General and Health Endpoints
 
 Router: `backend/app/main.py`
 
@@ -678,7 +768,7 @@ Checks database connectivity and returns database and migration information.
 
 A database failure returns `503 Service Unavailable`.
 
-## 12. Common Validation and Error Behavior
+## 13. Common Validation and Error Behavior
 
 The API uses Pydantic schemas to validate incoming request data.
 
@@ -712,7 +802,7 @@ Common HTTP status codes:
 
 The exact response body depends on the endpoint and error condition.
 
-## 13. Security and Privacy Considerations
+## 14. Security and Privacy Considerations
 
 The API implements several protections:
 
@@ -725,12 +815,12 @@ The API implements several protections:
 7. Soft deactivation of driver profiles and face embeddings to preserve historical records.
 8. No password hashes in user account responses.
 9. No exposure of other drivers' identities or scores through the personal ranking endpoint.
+10. Sessions are saved for the logged-in driver, and the face check flags sessions driven by someone else instead of counting them.
 
 Facial embeddings are biometric data and must be protected as sensitive information. Database access, backups, and enrollment procedures should follow appropriate privacy and consent requirements.
 
-## 14. Related Documentation
+## 15. Related Documentation
 
 - [Project README](../README.md)
-- [System Architecture](architecture.md)
 - [Database and Interface Contract](interface_contract.md)
 - [Scoring Methodology](scoring.md)

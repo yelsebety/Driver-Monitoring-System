@@ -98,12 +98,16 @@ Stores individual monitoring sessions.
 | `ended_at` | Session end timestamp |
 | `duration_seconds` | Session duration |
 | `status` | `running`, `completed`, or `interrupted` |
-| `termination_reason` | Reason the session ended |
-| `identity_status` | `recognized`, `unknown`, or `manual` |
-| `recognition_score` | Recognition similarity score |
+| `termination_reason` | `manual_stop`, `face_missing_timeout`, `camera_failure`, `system_interruption`, `driver_changed`, or `other` |
+| `identity_status` | `login` (the driver pressed Start), `recognized`, `manual`, or `unknown` |
+| `recognition_score` | Face similarity score of the face check |
+| `verification_status` | For `login` sessions: `pending`, `verified`, `mismatch`, `not_verified`, or `reviewed`; empty for other sessions |
+| `observed_driver_id` | For a `mismatch`: the other enrolled driver the face matched |
 | `created_at` | Record creation timestamp |
 
-A session can exist without an assigned driver when the driver's identity is unknown.
+Sessions are normally started by a driver (`login`), so they always have a driver. Older sessions can be `unknown` (no driver) until an admin assigns one.
+
+Session codes (`S36`, `S37`, ...) come from the database sequence `session_code_seq`, so every session gets the next number, even when two start at the same moment.
 
 ### Behavior Events
 
@@ -153,7 +157,8 @@ A driver account must be associated with a driver profile. Admin and Observer ac
 - One driver can have multiple face embeddings.
 - One driver can have multiple monitoring sessions.
 - One monitoring session can contain multiple behavior events.
-- A session can have no assigned driver when identity is unknown.
+- A session can have no assigned driver when identity is unknown (older sessions only).
+- A `mismatch` session also points to the driver whose face was seen (`observed_driver_id`).
 - A driver can have one associated login account.
 - A session's historical data is preserved when a driver profile is deactivated.
 
@@ -175,25 +180,33 @@ The Python camera engine communicates with FastAPI using HTTP requests.
 
 Camera-service requests authenticate through the `X-Camera-API-Key` header.
 
-### Driver Recognition
+### Start and End requests
 
-1. The camera engine detects a face.
-2. The face recognition model generates an embedding.
-3. The engine requests active recognition embeddings from `GET /face-embeddings/recognition`.
-4. The engine compares the current face embedding with stored driver embeddings.
-5. A recognized driver is associated with the monitoring session.
+`GET /camera/command?active_session_id=...`
+
+The camera engine calls this about once a second from a background thread (`backend/storage/camera_link.py`). Each call:
+
+- tells the API that the camera is online and which session it is recording;
+- returns what to do: `none`, `start` (with the driver who pressed Start), or `stop` (with the session to end).
 
 ### Session Creation
 
 `POST /sessions/start`
 
-Creates a new session with its identity status and optional driver association.
+When a `start` request arrives, the camera creates the session with `identity_status = "login"` and the driver's id. The API gives the session code, and the camera names its CSV backup the same way.
+
+### Face Verification
+
+1. At the start of the session, the engine loads the active embeddings of all drivers from `GET /face-embeddings/recognition`.
+2. About twice a second, it compares the face in the seat with them (`backend/core/identity_verifier.py`).
+3. After 5 matches in a row, or 30 seconds without a match, it reports the result with `PATCH /sessions/{session_id}/verification`: `verified`, `mismatch` (with the other driver), or `not_verified`.
+4. It keeps checking during the whole session: another enrolled driver seen for 10 seconds in a row ends the session with `driver_changed`.
 
 ### Identity Updates
 
 `PATCH /sessions/{session_id}/identity`
 
-Updates the identity of a running session when a driver is recognized.
+Assigns a recognized driver to a running `unknown` session. Only used by sessions that start without a login.
 
 ### Behavior Event Submission
 
@@ -240,7 +253,9 @@ The frontend uses the API for:
 
 The frontend does not query PostgreSQL directly.
 
-The live dashboard retrieves the latest monitoring state through `GET /live/state`.
+The live dashboard retrieves the latest monitoring state through `GET /live/state`, and whether a session is live through `GET /camera/status`.
+
+Drivers use `GET /me/session`, `POST /me/session/start` and `POST /me/session/stop` for the Start / End buttons. Admins decide who drove a flagged session with `GET /sessions/review` and `PATCH /sessions/{session_id}/review`.
 
 ## 9. Authentication and Permissions
 
@@ -250,7 +265,7 @@ The system supports three user roles:
 |---|---|
 | Admin | Driver and user management, enrollment, and full dashboard access |
 | Observer | Read-only monitoring, session, statistics, and leaderboard access |
-| Driver | Personal profile, statistics, session events, and ranking |
+| Driver | Start and end their own sessions; their own profile, statistics, session events, and ranking |
 
 User requests authenticate using JWT bearer tokens.
 
@@ -258,44 +273,44 @@ Camera-service requests use a separate API key.
 
 ## 10. Session Lifecycle
 
-The camera engine supports automatic standby and session management.
+Sessions are started and ended by the driver from *My dashboard*.
 
 ```text
-       ┌─────────────────────┐
-       │   Waiting for Face  │
-       └──────────┬──────────┘
-                  │ Face detected
-                  ▼
-       ┌─────────────────────┐
-       │  3-Second Countdown │
-       └──────────┬──────────┘
-                  │ Face remains
-                  ▼
-       ┌─────────────────────┐
-       │   Start Session     │
-       └──────────┬──────────┘
-                  │
-                  ▼
-       ┌─────────────────────┐
-       │  Driver Monitoring  │
-       └──────────┬──────────┘
-                  │ No face for 10 seconds
-                  ▼
-       ┌─────────────────────┐
-       │   Stop Session      │
-       └──────────┬──────────┘
-                  │
-                  └──────────────► Return to standby
+       ┌──────────────────────────────┐
+       │  Camera waiting for a driver │ <────────────────────────────┐
+       └──────────────┬───────────────┘                              │
+                      │ driver logs in and presses Start             │
+                      ▼                                              │
+       ┌──────────────────────────────┐                              │
+       │  Session starts (login)      │                              │
+       │  saved for that driver       │                              │
+       └──────────────┬───────────────┘                              │
+                      ▼                                              │
+       ┌──────────────────────────────┐                              │
+       │  Monitoring + face check     │                              │
+       │  verified / mismatch /       │                              │
+       │  not verified                │                              │
+       └──────────────┬───────────────┘                              │
+                      │ End button (manual_stop)                     │
+                      │ or no face for 15 s (face_missing_timeout)   │
+                      │ or another driver for 10 s (driver_changed)  │
+                      ▼                                              │
+       ┌──────────────────────────────┐                              │
+       │  Session ends and is saved   │ ─────────────────────────────┘
+       └──────────────────────────────┘
 ```
 
-The camera remains available during standby. A new session is created when a face remains present through the startup countdown.
+- Only one session runs at a time (one camera). Another driver's Start is refused with "The camera is busy".
+- If the camera program stops during a session, the driver's End button closes the session as `interrupted` (`system_interruption`).
+- Sessions with a `mismatch` or `not_verified` face check receive no driving score until an admin reviews them.
+- For testing, `python -m backend.main --driver "Name"` starts one session right away (`manual`).
 
-Pressing `q` exits the camera application.
+In the camera window, `c` calibrates the head pose and `q` exits the camera application.
 
 ## 11. Data and Interface Constraints
 
 - Driver IDs, session IDs, and embedding IDs use UUIDs.
-- Session codes are unique identifiers such as `S01`.
+- Session codes are `S` followed by 2 to 4 digits, such as `S36`, and are unique.
 - Behavior labels must match the supported values.
 - Event timestamps must be timezone-aware.
 - Event confidence values must be between 0 and 1.
@@ -303,11 +318,11 @@ Pressing `q` exits the camera application.
 - Face embeddings must contain exactly 128 finite numeric values.
 - Behavior-event batches contain between 1 and 500 events.
 - Only running sessions accept new behavior events.
-- Inactive drivers cannot be used for new recognized or manually assigned sessions.
+- Inactive drivers cannot be used for new sessions or assignments, and their logins stop working.
+- Only sessions started with a login (`identity_status = "login"`) receive a face-check result.
 
 ## 12. Related Documentation
 
 - [Project README](../README.md)
 - [API Reference](api.md)
 - [Scoring Methodology](scoring.md)
-- [System Architecture](architecture.md)
