@@ -15,6 +15,7 @@ from backend.app.routers import (
     auth,
     camera_control,
     dashboard,
+    deletion,
     drivers,
     face_embeddings,
     me,
@@ -39,6 +40,7 @@ app = FastAPI(
 app.include_router(auth.router)
 app.include_router(drivers.router)
 app.include_router(camera_control.router)   # before sessions: /sessions/review is not a session id
+app.include_router(deletion.router)
 app.include_router(sessions.router)
 app.include_router(face_embeddings.router)
 app.include_router(dashboard.router)

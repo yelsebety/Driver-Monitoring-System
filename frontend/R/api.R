@@ -545,3 +545,45 @@ api_drivers_overview <- function(include_inactive = TRUE, search = NULL) {
   if (is.null(d$last_session_at)) d$last_session_at <- NA_character_
   d
 }
+
+# ---------------------------------------------------------------------------
+# Permanent deletion (admin). The API asks for the session code / driver name
+# again, so a wrong click cannot delete anything.
+# ---------------------------------------------------------------------------
+
+api_delete <- function(path, query = list(), timeout_seconds = 20) {
+  req <- request(api_base_url()) |>
+    req_url_path_append(path) |>
+    req_url_query(!!!query) |>
+    req_method("DELETE") |>
+    req_timeout(timeout_seconds) |>
+    api_authorize() |>
+    req_error(is_error = function(resp) FALSE)
+  resp <- tryCatch(req_perform(req), error = function(e) {
+    stop("Cannot reach the API at ", api_base_url(), ". Is uvicorn running?", call. = FALSE)
+  })
+  if (resp_status(resp) >= 400) api_stop(resp_status(resp), api_error_text(resp_body_json(resp)))
+  resp_body_json(resp, simplifyVector = TRUE)
+}
+
+# A finished session and all its events (confirm_code = its code, e.g. "S42")
+api_delete_session <- function(session_id, confirm_code) {
+  api_delete(paste0("sessions/", session_id), list(confirm_code = confirm_code))
+}
+
+# All face samples of a driver, and the consent date (consent withdrawn)
+api_delete_face_data <- function(driver_id) {
+  api_delete(paste0("drivers/", driver_id, "/face-data"))
+}
+
+# mode = "anonymize" (personal data removed, sessions kept without a name)
+#     or "erase_all" (the driver and all their sessions)
+api_delete_driver <- function(driver_id, mode, confirm_name) {
+  api_delete(paste0("drivers/", driver_id, "/permanent"),
+             list(mode = mode, confirm_name = confirm_name))
+}
+
+# A login account
+api_delete_user <- function(user_id) {
+  api_delete(paste0("users/", user_id))
+}

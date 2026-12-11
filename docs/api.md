@@ -237,11 +237,11 @@ Embedding vectors are not included in this administrative response.
 
 ### DELETE `/face-embeddings/{embedding_id}`
 
-Deactivates a face embedding.
+Permanently deletes a face sample and returns it as it was.
 
 **Access:** Admin.
 
-This is a soft deactivation rather than permanent deletion.
+Face data is biometric data, so a removed sample is deleted for real, not just hidden.
 
 ### GET `/face-embeddings/recognition`
 
@@ -745,6 +745,22 @@ Finished sessions whose face check was `mismatch`, `not_verified`, or never comp
 ```
 
 The admin decides who drove: the session moves to that active driver and becomes `reviewed`, so it counts in that driver's score.
+
+## 11b. Permanent Deletion (Admin)
+
+Router: `backend/app/routers/deletion.py`
+
+Deactivating a driver or an account keeps everything. These endpoints remove data for good. Each one checks that nothing is part of a running session, and the session and driver deletions require the code or name to be typed again.
+
+| Endpoint | What it deletes |
+|---|---|
+| DELETE `/sessions/{session_id}?confirm_code=S42` | A finished session and all its behavior events |
+| DELETE `/drivers/{driver_id}/face-data` | All face samples of the driver, and the consent date (consent withdrawn) |
+| DELETE `/drivers/{driver_id}/permanent?mode=anonymize&confirm_name=...` | Name, email, face data and login; the sessions stay as "Deleted driver xxxx" so the statistics keep their numbers |
+| DELETE `/drivers/{driver_id}/permanent?mode=erase_all&confirm_name=...` | The driver, face data, login, and all their sessions and events |
+| DELETE `/users/{user_id}` | A login account (not your own, and not the last active admin) |
+
+Each answer reports what was deleted (`deleted_sessions`, `deleted_events`, `deleted_face_samples`, `deleted_logins`) and a `message`. A wrong code or name returns `422`, a running session `409`.
 
 ## 12. General and Health Endpoints
 

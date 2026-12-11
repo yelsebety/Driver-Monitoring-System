@@ -97,7 +97,7 @@ def list_face_embeddings(
 
 
 # ---------------------------------------------------------------------------
-# Deactivate a face embedding - ADMIN ONLY
+# Delete a face embedding - ADMIN ONLY
 # ---------------------------------------------------------------------------
 
 @router.delete(
@@ -109,7 +109,8 @@ def deactivate_face_embedding(
     db: Session = Depends(get_db),
     current_user=Depends(require_admin),
 ):
-    """Deactivate an embedding without permanently deleting it."""
+    """Permanently delete a face sample. Face data is biometric data, so a removed
+    sample is deleted for real, not just hidden. Returns it as it was."""
 
     embedding = db.get(FaceEmbedding, embedding_id)
 
@@ -119,12 +120,12 @@ def deactivate_face_embedding(
             detail="Face embedding not found",
         )
 
-    if embedding.is_active:
-        embedding.is_active = False
-        db.commit()
-        db.refresh(embedding)
+    removed = FaceEmbeddingRead.model_validate(embedding)
+    removed.is_active = False
+    db.delete(embedding)
+    db.commit()
 
-    return embedding
+    return removed
 
 
 # ---------------------------------------------------------------------------

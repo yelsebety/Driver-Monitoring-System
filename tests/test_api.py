@@ -497,3 +497,98 @@ def test_live_state_includes_the_camera(client, cam, admin, drivers_with_logins)
     assert live["camera_session_code"] == s["session_code"] == live["session_code"]
     assert live["verification_status"] == "pending"
     cam.stop()
+
+# ---------------------------------------------------------------- permanent deletion
+
+def test_delete_a_session_needs_its_code(client, admin, observer):
+    d = new_driver(client, admin)
+    sid = record_session(client, d["driver_id"], normal=40)
+    code = client.get(f"/sessions/{sid}", headers=admin).json()["session_code"]
+    assert client.delete(f"/sessions/{sid}", headers=observer, params={"confirm_code": code}).status_code == 403
+    assert client.delete(f"/sessions/{sid}", headers=admin, params={"confirm_code": "S00"}).status_code == 422
+    r = client.delete(f"/sessions/{sid}", headers=admin, params={"confirm_code": code.lower()})
+    assert r.status_code == 200 and r.json()["deleted_events"] == 40
+    assert client.get(f"/sessions/{sid}", headers=admin).status_code == 404
+
+
+def test_a_running_session_cannot_be_deleted(client, admin):
+    r = client.post("/sessions/start", headers=CAMERA, json={"identity_status": "unknown"})
+    s = r.json()
+    assert client.delete(f"/sessions/{s['session_id']}", headers=admin,
+                         params={"confirm_code": s["session_code"]}).status_code == 409
+    client.post(f"/sessions/{s['session_id']}/stop", headers=CAMERA, json={"termination_reason": "manual_stop"})
+
+
+def _add_face(driver_id):
+    from backend.app.models import FaceEmbedding
+    with SessionLocal() as db:
+        db.add(FaceEmbedding(driver_id=driver_id, embedding=[0.1] * 128,
+                             model_name="OpenCV SFace", capture_method="photo_upload", is_active=True))
+        db.commit()
+
+
+def test_removing_a_face_sample_really_deletes_it(client, admin):
+    d = new_driver(client, admin)
+    _add_face(d["driver_id"])
+    sample = client.get(f"/drivers/{d['driver_id']}/face-embeddings", headers=admin).json()[0]
+    assert client.delete(f"/face-embeddings/{sample['embedding_id']}", headers=admin).status_code == 200
+    left = client.get(f"/drivers/{d['driver_id']}/face-embeddings", headers=admin,
+                      params={"include_inactive": True}).json()
+    assert left == []                                    # gone, not just hidden
+
+
+def test_withdrawing_consent_deletes_all_face_data(client, admin):
+    d = new_driver(client, admin)
+    _add_face(d["driver_id"]); _add_face(d["driver_id"])
+    r = client.delete(f"/drivers/{d['driver_id']}/face-data", headers=admin)
+    assert r.json()["deleted_face_samples"] == 2
+    assert client.get(f"/drivers/{d['driver_id']}", headers=admin).json()["face_consent_at"] is None
+
+
+def _driver_with_everything(client, admin):
+    d = new_driver(client, admin, f"Erase Me {uuid.uuid4().hex[:4]}")
+    _add_face(d["driver_id"])
+    sid = record_session(client, d["driver_id"], normal=40)
+    email = f"{uuid.uuid4().hex[:8]}@erase.example"
+    client.post("/users", headers=admin, json={"email": email, "password": "erase-pass-1",
+                                               "role": "driver", "driver_id": d["driver_id"]})
+    return d, sid, email
+
+
+def test_erase_a_driver_completely(client, admin):
+    d, sid, email = _driver_with_everything(client, admin)
+    bad = client.delete(f"/drivers/{d['driver_id']}/permanent", headers=admin,
+                        params={"mode": "erase_all", "confirm_name": "someone else"})
+    assert bad.status_code == 422
+    r = client.delete(f"/drivers/{d['driver_id']}/permanent", headers=admin,
+                      params={"mode": "erase_all", "confirm_name": d["full_name"].upper()})
+    assert r.status_code == 200, r.text
+    out = r.json()
+    assert (out["deleted_sessions"], out["deleted_events"], out["deleted_face_samples"],
+            out["deleted_logins"]) == (1, 40, 1, 1)
+    assert client.get(f"/drivers/{d['driver_id']}", headers=admin).status_code == 404
+    assert client.get(f"/sessions/{sid}", headers=admin).status_code == 404
+    assert client.post("/auth/login", json={"email": email, "password": "erase-pass-1"}).status_code == 401
+
+
+def test_anonymize_a_driver_keeps_the_sessions(client, admin):
+    d, sid, email = _driver_with_everything(client, admin)
+    r = client.delete(f"/drivers/{d['driver_id']}/permanent", headers=admin,
+                      params={"mode": "anonymize", "confirm_name": d["full_name"]})
+    assert r.status_code == 200 and r.json()["deleted_logins"] == 1
+    after = client.get(f"/drivers/{d['driver_id']}", headers=admin).json()
+    assert after["full_name"].startswith("Deleted driver") and after["email"] is None
+    assert after["is_active"] is False and after["face_consent_at"] is None
+    assert client.get(f"/sessions/{sid}", headers=admin).status_code == 200      # statistics keep it
+    assert client.get(f"/drivers/{d['driver_id']}/face-embeddings", headers=admin,
+                      params={"include_inactive": True}).json() == []
+
+
+def test_delete_login_accounts_safely(client, admin):
+    r = client.post("/users", headers=admin, json={"full_name": "Temp Observer", "role": "observer",
+                                                   "email": f"{uuid.uuid4().hex[:8]}@x.example",
+                                                   "password": "temp-pass-12"})
+    uid = r.json()["user_id"]
+    assert client.delete(f"/users/{uid}", headers=admin).status_code == 200
+    me = client.get("/auth/me", headers=admin).json()["user_id"]
+    assert client.delete(f"/users/{me}", headers=admin).status_code == 400

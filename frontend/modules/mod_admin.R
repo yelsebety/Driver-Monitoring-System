@@ -10,6 +10,8 @@
 #     (the session's identity becomes "manual"; Admin only)
 #   - sessions to review: a driver pressed Start but the face in the seat was
 #     another driver or nobody known; the admin decides who drove
+#   - permanent deletion: a session, a driver (erase everything, or erase the
+#     personal data and keep the statistics), all face data, a login account
 #   - login accounts: create a driver's login from the driver's panel (email +
 #     starting password), add admins / observers, set a new password,
 #     deactivate or re-activate a login
@@ -63,6 +65,15 @@ admin_ui <- function(id) {
              "These sessions do not count in any score until you decide who drove."),
     DTOutput(ns("review_table")),
     uiOutput(ns("review_actions")),
+    hr(),
+    h4("Delete a session"),
+    helpText("Removes a finished session and all its events for good, for example a test",
+             "or a recording made by mistake. It cannot be undone."),
+    fluidRow(
+      column(6, selectizeInput(ns("del_session"), NULL, choices = NULL, width = "100%",
+                               options = list(placeholder = "Choose a session..."))),
+      column(3, actionButton(ns("del_session_btn"), "Delete session...", class = "btn-danger"))
+    ),
     hr(),
     h4("Login accounts"),
     helpText("Who can log in to this dashboard. Admins see everything, observers see",
@@ -211,6 +222,12 @@ admin_server <- function(id) {
                         value = FALSE),
           actionButton(ns("enroll"), "Upload and enroll", class = "btn-primary"),
           uiOutput(ns("enroll_result"))
+        ),
+        div(style = "margin-top:15px; padding-top:10px; border-top:2px solid #ffcdd2",
+          h5(style = "color:#c62828", "Delete for good"),
+          helpText("Deactivating (above) keeps everything. These buttons remove data permanently."),
+          actionButton(ns("del_face_btn"), "Delete all face data (consent withdrawn)..."),
+          actionButton(ns("del_driver_btn"), "Delete driver...", class = "btn-danger")
         )
       )
     })
@@ -326,9 +343,9 @@ admin_server <- function(id) {
         return()
       }
       showModal(modalDialog(
-        title = "Remove this face sample?",
-        "The camera will no longer use it to recognize this driver.",
-        "If all samples are removed, the driver must be enrolled again.",
+        title = "Delete this face sample?",
+        "It is deleted for good: the camera will no longer use it to recognize this driver.",
+        "If all samples are deleted, the driver must be enrolled again.",
         footer = tagList(modalButton("Cancel"),
                          actionButton(ns("confirm_remove"), "Remove", class = "btn-danger"))
       ))
@@ -340,7 +357,7 @@ admin_server <- function(id) {
       removeModal()
       tryCatch({
         api_remove_face_sample(s$embedding_id[row])
-        showNotification("Face sample removed.", type = "message")
+        showNotification("Face sample deleted.", type = "message")
         bump()
       }, error = notify_error)
     })
@@ -412,6 +429,115 @@ admin_server <- function(id) {
     observeEvent(input$review_keep, decide(chosen_review()$driver_id))
     observeEvent(input$review_move, decide(chosen_review()$observed_driver_id))
     observeEvent(input$review_other_btn, decide(input$review_other))
+
+    # ---------- permanent deletion ----------
+    sessions_changed <- reactiveVal(0)
+
+    all_sessions <- reactive({
+      input$refresh
+      changed()
+      sessions_changed()
+      review_changed()
+      req(api_up())
+      tryCatch(api_list_sessions(), error = function(e) NULL)
+    })
+
+    observe({
+      s <- all_sessions()
+      choices <- character()
+      if (!is.null(s) && nrow(s) > 0) {
+        s <- s[s$status != "running", , drop = FALSE]
+        labels <- paste(s$session_code, "\u00B7",
+                        ifelse(is.na(s$driver_name), "Unknown driver", s$driver_name), "\u00B7",
+                        format(s$started_at, "%Y-%m-%d %H:%M"), "\u00B7",
+                        ifelse(is.na(s$duration_seconds), "-", vapply(s$duration_seconds, format_duration, character(1))))
+        choices <- setNames(s$session_id, labels)
+      }
+      updateSelectizeInput(session, "del_session", choices = choices, selected = character(),
+                           server = TRUE)
+    })
+
+    chosen_delete <- reactive({
+      s <- all_sessions()
+      req(s, input$del_session)
+      s[s$session_id == input$del_session, , drop = FALSE]
+    })
+
+    observeEvent(input$del_session_btn, {
+      if (!isTruthy(input$del_session)) {
+        showNotification("Choose a session first.", type = "warning")
+        return()
+      }
+      x <- chosen_delete(); req(nrow(x) == 1)
+      showModal(modalDialog(
+        title = paste("Delete session", x$session_code, "for good?"),
+        p("The session and all its events are deleted from the database. Its scores and",
+          "statistics change. This cannot be undone."),
+        textInput(ns("del_session_code"), paste0("Type ", x$session_code, " to confirm")),
+        footer = tagList(modalButton("Cancel"),
+                         actionButton(ns("del_session_go"), "Delete", class = "btn-danger"))
+      ))
+    })
+    observeEvent(input$del_session_go, {
+      x <- chosen_delete(); req(nrow(x) == 1)
+      tryCatch({
+        res <- api_delete_session(x$session_id, input$del_session_code)
+        removeModal()
+        showNotification(res$message, type = "message", duration = 8)
+        sessions_changed(sessions_changed() + 1)
+        review_changed(review_changed() + 1)
+        bump()
+      }, error = notify_error)
+    })
+
+    observeEvent(input$del_face_btn, {
+      d <- selected(); req(d)
+      showModal(modalDialog(
+        title = paste("Delete all face data of", d$full_name, "?"),
+        p("Use this when the driver withdraws consent. All face samples are deleted for",
+          "good and the consent date is cleared. Their sessions stay."),
+        p("Afterwards the camera cannot verify this driver: their new sessions go to",
+          "Sessions to review until they are enrolled again."),
+        footer = tagList(modalButton("Cancel"),
+                         actionButton(ns("del_face_go"), "Delete face data", class = "btn-danger"))
+      ))
+    })
+    observeEvent(input$del_face_go, {
+      d <- selected(); req(d)
+      tryCatch({
+        res <- api_delete_face_data(d$driver_id)
+        removeModal()
+        showNotification(res$message, type = "message", duration = 8)
+        bump()
+      }, error = notify_error)
+    })
+
+    observeEvent(input$del_driver_btn, {
+      d <- selected(); req(d)
+      showModal(modalDialog(
+        title = paste("Delete", d$full_name, "for good?"),
+        radioButtons(ns("del_driver_mode"), NULL, choices = c(
+          "Erase the personal data, keep the statistics (recommended): name, email, face data and login are deleted; the sessions stay as \"Deleted driver\"" = "anonymize",
+          "Erase everything: the driver, face data, login, and ALL their sessions and events" = "erase_all")),
+        textInput(ns("del_driver_name"), paste0('Type the name "', d$full_name, '" to confirm')),
+        p(style = "color:#c62828", "This cannot be undone."),
+        footer = tagList(modalButton("Cancel"),
+                         actionButton(ns("del_driver_go"), "Delete", class = "btn-danger")),
+        size = "l"
+      ))
+    })
+    observeEvent(input$del_driver_go, {
+      d <- selected(); req(d)
+      tryCatch({
+        res <- api_delete_driver(d$driver_id, input$del_driver_mode, input$del_driver_name)
+        removeModal()
+        showNotification(res$message, type = "message", duration = 10)
+        bump()
+        users_changed(users_changed() + 1)
+        sessions_changed(sessions_changed() + 1)
+        review_changed(review_changed() + 1)
+      }, error = notify_error)
+    })
 
     # ---------- login accounts ----------
     users_changed <- reactiveVal(0)          # bumps after every account change
@@ -560,7 +686,8 @@ admin_server <- function(id) {
                  if (a$is_active)
                    actionButton(ns("acc_off"), "Deactivate", class = "btn-danger")
                  else
-                   actionButton(ns("acc_on"), "Re-activate", class = "btn-success"))
+                   actionButton(ns("acc_on"), "Re-activate", class = "btn-success"),
+                 actionButton(ns("acc_delete"), "Delete account..."))
         )
       )
     })
@@ -576,6 +703,27 @@ admin_server <- function(id) {
     observeEvent(input$acc_on, {
       a <- selected_account(); req(a)
       set_active(a$user_id, TRUE, a$full_name)
+    })
+    observeEvent(input$acc_delete, {
+      a <- selected_account(); req(a)
+      showModal(modalDialog(
+        title = paste("Delete the account", a$email, "?"),
+        if (a$role == "driver")
+          p("The driver can no longer log in. The driver profile, face data and sessions stay;",
+            "you can create a new login for them later.")
+        else p("This person can no longer log in. Deactivating keeps the account instead."),
+        footer = tagList(modalButton("Cancel"),
+                         actionButton(ns("acc_delete_go"), "Delete account", class = "btn-danger"))
+      ))
+    })
+    observeEvent(input$acc_delete_go, {
+      a <- selected_account(); req(a)
+      tryCatch({
+        res <- api_delete_user(a$user_id)
+        removeModal()
+        showNotification(res$message, type = "message")
+        bump_users()
+      }, error = notify_error)
     })
 
     observeEvent(input$acc_create, {
