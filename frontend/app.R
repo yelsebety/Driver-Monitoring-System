@@ -106,6 +106,32 @@ ui <- fluidPage(
     .topbar .who { color: #555; }
     .role-badge { background: #37474f; color: white; border-radius: 10px;
                   padding: 2px 10px; font-size: 12px; margin: 0 10px; }
+    .emergency { color: white; border-radius: 8px; padding: 12px 16px; margin-bottom: 8px; }
+    .emergency.open { background: #c62828; animation: sos-pulse 1s infinite alternate; }
+    .emergency.acknowledged { background: #ef6c00; }
+    .emergency .call { font-size: 20px; font-weight: bold; }
+    .emergency .btn { margin-left: 6px; }
+    @keyframes sos-pulse { from { box-shadow: 0 0 0 0 rgba(198,40,40,.9); }
+                           to { box-shadow: 0 0 18px 6px rgba(198,40,40,.4); } }
+    .sos-btn { font-size: 22px; font-weight: bold; padding: 14px 28px; }
+    .sos-kind { width: 100%; font-size: 18px; margin-bottom: 8px; padding: 12px; }
+  ")),
+  # Emergency banner buttons, and a short alarm sound when a NEW emergency appears
+  tags$script(HTML("
+    $(document).on('click', '.emergency-action', function() {
+      Shiny.setInputValue('emergency_action',
+        {id: $(this).data('id'), action: $(this).data('action'), nonce: Math.random()});
+    });
+    Shiny.addCustomMessageHandler('emergency_sound', function(msg) {
+      try {
+        var ctx = new (window.AudioContext || window.webkitAudioContext)();
+        [0, 0.35, 0.7].forEach(function(t) {
+          var o = ctx.createOscillator(), g = ctx.createGain();
+          o.frequency.value = 880; o.connect(g); g.connect(ctx.destination);
+          g.gain.value = 0.25; o.start(ctx.currentTime + t); o.stop(ctx.currentTime + t + 0.25);
+        });
+      } catch (e) {}
+    });
   ")),
   # Pressing Enter in the password box clicks "Log in"
   tags$script(HTML("
@@ -147,6 +173,7 @@ main_ui <- function(user) {
   is_admin <- identical(user$role, "admin")
   tagList(
     topbar_ui(user),
+    uiOutput("emergency_banner"),             # calls for help, on every tab
     tabsetPanel(
       id = "main_tabs",
       # ---- 1. Live monitor ----
@@ -311,12 +338,87 @@ server <- function(input, output, session) {
   # Admins and observers see all drivers' data; drivers only their own
   is_staff <- reactive(!is.null(user()) && user()$role %in% c("admin", "observer"))
 
+  # ---------- what changed? one tiny request per second ----------
+  # The dashboard does one thing at a time for ALL open tabs, so it must not ask
+  # the (slow, online) database every second. GET /changes answers from the API's
+  # memory in milliseconds; the parts below load real data only when their
+  # version changed (plus a slow safety refresh).
+  versions <- list(emergencies = reactiveVal(NULL), sessions = reactiveVal(NULL),
+                   live = reactiveVal(NULL))
+  observe({
+    req(user())
+    invalidateLater(1000)
+    ch <- api_changes()
+    if (is.null(ch)) return()
+    v <- change_versions(ch)
+    for (k in names(v)) if (!identical(v[[k]], isolate(versions[[k]]()))) versions[[k]](v[[k]])
+  })
+
+  # ---------- emergencies: a banner on every tab of admins and observers ----------
+  emergencies <- reactiveVal(NULL)
+  seen_ids <- reactiveVal(character())
+  observe({
+    req(is_staff())
+    versions$emergencies()            # reload at once when an emergency was made / seen / resolved
+    invalidateLater(30000)            # and every 30 s just in case
+    e <- tryCatch(api_emergencies("active"), error = function(err) NULL)
+    if (!identical(e, isolate(emergencies()))) {
+      new_open <- if (is.null(e)) character()
+                  else setdiff(e$emergency_id[e$status == "open"], isolate(seen_ids()))
+      if (length(new_open) > 0) {
+        session$sendCustomMessage("emergency_sound", list())
+        seen_ids(c(isolate(seen_ids()), new_open))
+      }
+      emergencies(e)
+    }
+  })
+
+  output$emergency_banner <- renderUI({
+    e <- emergencies()
+    if (is.null(e) || nrow(e) == 0) return(NULL)
+    tagList(lapply(seq_len(nrow(e)), function(i) {
+      x <- e[i, ]
+      when <- format(parse_api_time(x$created_at), "%H:%M:%S")
+      who <- if (is.na(x$driver_name)) "Unknown driver" else x$driver_name
+      div(class = paste("emergency", x$status),
+        div(style = "float:right",
+          if (x$status == "open")
+            tags$button(class = "btn btn-default emergency-action", `data-id` = x$emergency_id,
+                        `data-action` = "acknowledged", "Seen - I'm handling it"),
+          tags$button(class = "btn btn-default emergency-action", `data-id` = x$emergency_id,
+                      `data-action` = "resolved", "Resolved")),
+        div(style = "font-size:22px; font-weight:bold",
+            if (x$status == "open") "EMERGENCY: " else "Being handled: ",
+            EMERGENCY_LABELS[[x$kind]], " \u00B7 ", who,
+            if (!is.na(x$session_code)) paste0(" \u00B7 ", x$session_code), " \u00B7 ", when,
+            if (isTRUE(x$silent)) " \u00B7 SILENT ALARM"),
+        div(class = "call", "Call: ", x$call),
+        if (!is.na(x$details)) div(x$details),
+        if (x$status == "acknowledged")
+          div(paste0("Seen by ", x$acknowledged_by_name, " at ",
+                     format(parse_api_time(x$acknowledged_at), "%H:%M:%S"),
+                     if (!is.na(x$note)) paste0(" \u2014 ", x$note) else ""))
+      )
+    }))
+  })
+
+  observeEvent(input$emergency_action, {
+    a <- input$emergency_action
+    tryCatch({
+      api_update_emergency(a$id, a$action)
+      emergencies(tryCatch(api_emergencies("active"), error = function(err) NULL))
+      showNotification(if (a$action == "resolved") "Emergency marked as resolved."
+                       else "Marked as seen: the driver can see that help is coming.",
+                       type = "message")
+    }, error = function(err) showNotification(conditionMessage(err), type = "error"))
+  })
+
   # Each part starts the first time its tab is opened (not all at login), so
   # logging in only loads the first tab. My dashboard starts at a driver's login.
   started <- new.env()
   observeEvent(user(), {
     if (identical(user()$role, "driver") && is.null(started$me)) {
-      my_dashboard_server("me")                              # frontend/modules/mod_my_dashboard.R
+      my_dashboard_server("me", versions)                    # frontend/modules/mod_my_dashboard.R
       started$me <- TRUE
     }
   })
@@ -332,7 +434,7 @@ server <- function(input, output, session) {
       started$lb <- TRUE
     }
     if (tab == "admin" && identical(user()$role, "admin") && is.null(started$admin)) {
-      admin_server("adm")                                      # frontend/modules/mod_admin.R
+      admin_server("adm", versions)                            # frontend/modules/mod_admin.R
       started$admin <- TRUE
     }
     if (tab %in% c("Overview", "Statistics", "Session Explorer")) data_needed(TRUE)
@@ -376,11 +478,11 @@ server <- function(input, output, session) {
   # ---------- 1. Live monitor ----------
   # From the database (GET /live/state); from the newest CSV file if the API is off.
   # Both give: the last row, the recent risky rows, and how old the data is.
-  # Asked every second, but the cards and the table only redraw when NEW events
-  # arrived (about every 3 s). Redrawing every second made the Recent events
-  # table blink empty: with the online database each redraw is slower than a second.
-  # One request per second (GET /live/state also says whether the camera is
-  # online and which session it records), and only while this tab is open.
+  # Loaded only when GET /changes says new events arrived (about every 3 s while
+  # a session runs) or a session / the camera changed, plus every 5 s; only while
+  # this tab is open. The cards and the table only redraw when NEW events arrived
+  # (redrawing every second made the Recent events table blink empty).
+  # GET /live/state also says whether the camera is online and which session it records.
   load_live <- function(st) {
     if (!is.null(st)) {
       if (!isTRUE(st$has_session) || length(st$recent_events) == 0) return(NULL)
@@ -420,7 +522,8 @@ server <- function(input, output, session) {
   live_status <- reactiveVal(NULL)     # LIVE / waiting / camera not connected / API down
   observe({
     req(is_staff(), identical(input$main_tabs, "Live Monitor"))
-    invalidateLater(1000)
+    versions$live()                   # reload when new events arrived or a session / the camera changed
+    invalidateLater(5000)             # and every 5 s, so old data stops counting as live
     st <- tryCatch(api_get("live/state", query = list(recent = 30), timeout_seconds = 3),
                    error = function(e) NULL)
     status <- live_status_from(st)

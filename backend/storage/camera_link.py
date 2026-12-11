@@ -6,7 +6,7 @@ Commands ("start" for a driver, "stop" for a session) wait in a queue that the
 camera loop reads with next_command(), so the video never stutters.
 
 Also reports the face check of a driver-started session
-(PATCH /sessions/{id}/verification).
+(PATCH /sessions/{id}/verification) and emergencies (POST /emergencies/camera).
 """
 
 import queue
@@ -67,6 +67,25 @@ class CameraLink:
             print(f"[VERIFY] Could not report '{status}' ({r.status_code}): {r.text[:150]}")
         except httpx.HTTPError as e:
             print(f"[VERIFY] Could not report '{status}' ({type(e).__name__})")
+        return False
+
+    def report_emergency(self, kind, session_id=None, details=None):
+        """kind: 'sos' (S key) or 'not_responding'. Returns True when the dashboard got it."""
+        if not self.enabled:
+            return False
+        body = {"kind": kind}
+        if session_id:
+            body["session_id"] = str(session_id)
+        if details:
+            body["details"] = details[:500]
+        try:
+            r = self._client.post("/emergencies/camera", json=body)
+            if r.status_code == 201:
+                print(f"[EMERGENCY] '{kind}' sent to the dashboard.")
+                return True
+            print(f"[EMERGENCY] Could not send '{kind}' ({r.status_code}): {r.text[:150]}")
+        except httpx.HTTPError as e:
+            print(f"[EMERGENCY] Could not send '{kind}' ({type(e).__name__}) - API not reachable")
         return False
 
     def _loop(self):

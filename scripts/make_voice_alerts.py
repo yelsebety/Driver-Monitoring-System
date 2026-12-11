@@ -28,6 +28,9 @@ MESSAGES = {
     "distracted.wav": "Eyes on the road, please.",
     "eating.wav": "Please don't eat while driving.",
     "drinking.wav": "Please don't drink while driving.",
+    # announcements
+    "not_responding.wav": "No response. Help has been requested.",
+    "sos.wav": "Help has been requested.",
 }
 
 

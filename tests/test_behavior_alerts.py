@@ -248,3 +248,16 @@ def test_a_missing_clip_falls_back_to_beeps(alert_clock, voices, beeps, tmp_path
     m = voice_manager()
     assert m.trigger("Distracted", "Using Phone") is True
     assert voices == [] and beeps == [1500, 1500]
+
+def test_an_announcement_is_not_cut_off_by_alerts(alert_clock, voices, tmp_path):
+    with wave.open(str(tmp_path / "alerts" / "not_responding.wav"), "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(8000)
+        w.writeframes(b"\x00\x00" * 8000 * 3)                 # 3 seconds
+    m = voice_manager()
+    alert_clock.now = 10.0
+    m.announce("not_responding")
+    alert_clock.now = 11.0
+    assert m.trigger("Drowsy", "Drowsy") is False           # still announcing
+    alert_clock.now = 13.5
+    assert m.trigger("Drowsy", "Drowsy") is True
+    assert voices == ["not_responding.wav", "drowsy.wav"]

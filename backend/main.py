@@ -10,6 +10,7 @@ from backend.core.ear_calculator import EarTracker, average_ear
 from backend.core.face_mesh import FaceMesh
 from backend.core.face_recognition import FaceRecognizer
 from backend.core.head_pose import HeadPoseEstimator
+from backend.core.emergency_watch import NotRespondingWatch
 from backend.core.identity_verifier import IdentityVerifier
 from backend.core.object_detector import ObjectDetector
 from backend.storage.api_logger import ApiLogger
@@ -273,6 +274,9 @@ def main():
 
                 "verifier": verifier,
                 "last_check": 0.0,
+
+                "not_responding": NotRespondingWatch(),
+                "emergency_banner_until": 0.0,
             }
 
 
@@ -331,7 +335,7 @@ def main():
         print("========================================")
         print("[SYSTEM] Waiting for a driver to log in and press Start.")
         print(f"[SYSTEM] A session ends with End, or after {NO_FACE_END_SECONDS} s without a face.")
-        print("[SYSTEM] Press 'q' to quit.")
+        print("[SYSTEM] Press 'q' to quit, 's' to call for help (SOS).")
         print("========================================\n")
 
         if manual_mode:
@@ -399,6 +403,10 @@ def main():
 
                 if key == ord("q"):
                     quit_application = True
+
+                elif key == ord("s"):
+                    if link.report_emergency("sos", details="S key on the camera (no session running)"):
+                        notice = ("SOS sent - help has been requested.", current_time + NOTICE_SECONDS)
 
                 continue
 
@@ -536,6 +544,21 @@ def main():
             )
 
             alert_mgr.trigger(state, classifier.behavior)
+
+            # ---------------------------------------------
+            # DRIVER NOT RESPONDING: eyes closed for 25 s despite the alerts
+            # (the time is NOT_RESPONDING_SECONDS in backend/core/emergency_watch.py)
+            # ---------------------------------------------
+
+            if session["not_responding"].update(ear_state.get("closed_duration", 0.0)):
+                print("[EMERGENCY] Eyes closed for "
+                      f"{session['not_responding'].seconds:.0f} s: driver not responding.")
+                link.report_emergency(
+                    "not_responding", session_id=api.session_id,
+                    details=f"Eyes closed for {session['not_responding'].seconds:.0f} seconds "
+                            "despite the drowsiness alerts")
+                alert_mgr.announce("not_responding")
+                session["emergency_banner_until"] = current_time + 15
 
             # ---------------------------------------------
             # SAVE RESULT TO SESSION CSV AND API
@@ -712,6 +735,11 @@ def main():
                 2,
             )
 
+            if current_time < session["emergency_banner_until"]:
+                cv2.rectangle(frame, (0, h // 2 - 35), (w, h // 2 + 25), (0, 0, 200), -1)
+                cv2.putText(frame, "EMERGENCY - HELP HAS BEEN REQUESTED", (10, h // 2),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.75, (255, 255, 255), 2)
+
             cv2.imshow("Driver Monitoring System", frame)
 
             key = cv2.waitKey(1) & 0xFF
@@ -719,6 +747,14 @@ def main():
             if key == ord("q"):
 
                 quit_application = True
+
+            elif key == ord("s"):
+
+                # SOS from the camera window (e.g. the dashboard is not at hand)
+                if link.report_emergency("sos", session_id=api.session_id,
+                                         details="S key on the camera"):
+                    alert_mgr.announce("sos")
+                    session["emergency_banner_until"] = current_time + 15
 
             elif key == ord("c"):
 

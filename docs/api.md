@@ -762,6 +762,39 @@ Deactivating a driver or an account keeps everything. These endpoints remove dat
 
 Each answer reports what was deleted (`deleted_sessions`, `deleted_events`, `deleted_face_samples`, `deleted_logins`) and a `message`. A wrong code or name returns `422`, a running session `409`.
 
+## 11c. Emergencies (SOS)
+
+Router: `backend/app/routers/emergencies.py`
+
+A call for help comes from the driver's **SOS** button, the **S key** in the camera window, or automatically when the driver's eyes stay closed for **25 seconds** despite the alerts ("driver not responding"). The system never calls emergency numbers itself: the alarm appears at the top of every page of the admins and observers, with the number to call (Egypt: police 122, ambulance 123, fire brigade 180).
+
+| Endpoint | Access | What it does |
+|---|---|---|
+| POST `/me/emergency` | Driver | `{"kind": "accident" \| "medical" \| "robbery" \| "fire" \| "sos", "silent": false}`; linked to the driver's running session. A robbery is always silent. Pressing again within 60 seconds returns the same call |
+| GET `/me/emergencies` | Driver | The driver's latest calls and their status |
+| POST `/emergencies/camera` | Camera API key | `{"kind": "sos" \| "not_responding", "session_id": "…", "details": "…"}` |
+| GET `/emergencies?status=active` | Admin, Observer | `open`, `active` (open or acknowledged) or `all`; open first |
+| PATCH `/emergencies/{id}` | Admin, Observer | `{"status": "acknowledged" \| "resolved", "note": "…"}`: Seen (the driver sees that help is coming) or Resolved |
+
+Each emergency includes `driver_name`, `session_code`, `call` (who to call), `acknowledged_by_name`, and the times it was created, seen and resolved.
+
+## 11d. What Changed? (for the dashboard)
+
+File: `backend/app/changes.py`
+
+### GET `/changes`
+
+Any valid login token (admin, observer or driver). The token is checked but not looked up in the database, so the answer comes from memory in a few milliseconds:
+
+```json
+{"boot": "a1b2c3d4", "emergencies": 4, "sessions": 17, "behavior_events": 230,
+ "camera": "online|<active session id>|start|<driver id>"}
+```
+
+Each number goes up when a row of that table is saved (counted automatically after every successful database commit). `camera` changes when the camera program goes online/offline, starts/ends a session, or a Start/End is waiting. `boot` changes when the API restarts (the numbers start again).
+
+Why: the R dashboard does one thing at a time for **all** open tabs. Asking the online database every 1–3 seconds kept it busy all the time, so clicks waited minutes. Now every tab asks `/changes` once a second and loads the real data (emergencies, my session, Live Monitor) **only when the matching number changed**, plus a slow safety refresh (5–30 s).
+
 ## 12. General and Health Endpoints
 
 Router: `backend/app/main.py`

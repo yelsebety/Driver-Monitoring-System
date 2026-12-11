@@ -127,12 +127,18 @@ def get_current_user(
     except (InvalidTokenError, ValueError, TypeError):
         raise credentials_exception
 
-    # Always retrieve the latest account information from Neon.
-    user = db.scalar(
-        select(User).where(User.user_id == user_uuid)
-    )
+    # Always retrieve the latest account information from Neon: the account and
+    # (for a driver login) whether the driver profile is active, in ONE query.
+    row = db.execute(
+        select(User, Driver.is_active)
+        .outerjoin(Driver, Driver.driver_id == User.driver_id)
+        .where(User.user_id == user_uuid)
+    ).first()
 
-    if user is None or not _account_is_usable(db, user):
+    if row is None:
+        raise credentials_exception
+    user, driver_is_active = row
+    if not user.is_active or (user.role == "driver" and not driver_is_active):
         raise credentials_exception
 
     if user.role not in ROLES:

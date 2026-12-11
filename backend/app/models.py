@@ -364,3 +364,72 @@ class User(Base):
         ),
         Index("idx_users_email", "email"),
     )
+
+# ---------------------------------------------------------
+# 6. EMERGENCIES (SOS button, S key, "driver not responding")
+# ---------------------------------------------------------
+class Emergency(Base):
+    """A call for help. The system never calls emergency numbers itself: the
+    admin / observer sees the alarm on the dashboard and makes the call."""
+
+    __tablename__ = "emergencies"
+
+    emergency_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        server_default=func.gen_random_uuid(),
+    )
+
+    session_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("sessions.session_id", ondelete="SET NULL"),
+    )
+
+    driver_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("drivers.driver_id", ondelete="SET NULL"),
+    )
+
+    # accident / medical / robbery / fire / sos / not_responding
+    kind: Mapped[str] = mapped_column(String(20), nullable=False)
+
+    # driver_button (My dashboard) / camera_key (S key) / automatic (not responding)
+    source: Mapped[str] = mapped_column(String(20), nullable=False)
+
+    # true: no sound or message in the car (e.g. a robbery)
+    silent: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false")
+
+    # open -> acknowledged (someone is handling it) -> resolved
+    status: Mapped[str] = mapped_column(String(20), nullable=False, server_default="open")
+
+    details: Mapped[str | None] = mapped_column(Text)
+    note: Mapped[str | None] = mapped_column(Text)
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    acknowledged_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.user_id", ondelete="SET NULL"),
+    )
+
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (
+        CheckConstraint(
+            "kind IN ('accident', 'medical', 'robbery', 'fire', 'sos', 'not_responding')",
+            name="valid_emergency_kind",
+        ),
+        CheckConstraint(
+            "source IN ('driver_button', 'camera_key', 'automatic')",
+            name="valid_emergency_source",
+        ),
+        CheckConstraint(
+            "status IN ('open', 'acknowledged', 'resolved')",
+            name="valid_emergency_status",
+        ),
+        Index("idx_emergencies_status_created", "status", "created_at"),
+    )

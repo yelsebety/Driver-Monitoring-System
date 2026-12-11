@@ -10,7 +10,8 @@
 #
 # At the top: the Start / End buttons. Start asks the camera program to begin a
 # session for this driver; the camera then checks the face (verified, or flagged
-# for the admin). End stops it. The card checks the state every 2 seconds.
+# for the admin). End stops it. The card reloads as soon as GET /changes says a
+# session or the camera changed (app.R asks that once a second), and every 15 s.
 #
 # Needs: frontend/R/api.R, mod_drivers.R, and from app.R: stat_card(),
 # BEHAVIORS, BEHAVIOR_COLORS. uvicorn must be running.
@@ -20,6 +21,7 @@ my_dashboard_ui <- function(id) {
   tabPanel("My dashboard", value = "my_dashboard",
     br(),
     uiOutput(ns("session_card")),
+    uiOutput(ns("sos_card")),
     uiOutput(ns("profile")),
     fluidRow(
       column(5, dateRangeInput(ns("dates"), "My sessions between",
@@ -30,7 +32,7 @@ my_dashboard_ui <- function(id) {
   )
 }
 
-my_dashboard_server <- function(id) {
+my_dashboard_server <- function(id, versions = NULL) {
   moduleServer(id, function(input, output, session) {
 
     # Check the API every 15 s; api_up only changes when the API goes up or down
@@ -57,8 +59,12 @@ my_dashboard_server <- function(id) {
         session_state(new)
       }
     }
+    # versions: from app.R (GET /changes); without it, the old way (every 2 s)
     observe({
-      invalidateLater(2000)
+      if (is.null(versions)) invalidateLater(2000) else {
+        versions$sessions()                # a session / the camera changed: reload now
+        invalidateLater(15000)
+      }
       refresh_session()
     })
 
@@ -111,6 +117,82 @@ my_dashboard_server <- function(id) {
         showNotification(conditionMessage(e), type = "error"))
       refresh_session()
     })
+
+    # ---------- SOS ----------
+    my_calls <- reactiveVal(list())
+    refresh_calls <- function() {
+      new <- tryCatch(api_my_emergencies(1), error = function(e) NULL)
+      if (!is.null(new) && !identical(new, isolate(my_calls()))) my_calls(new)
+    }
+    observe({
+      if (is.null(versions)) invalidateLater(3000) else {
+        versions$emergencies()             # my call was seen / resolved: reload now
+        invalidateLater(30000)
+      }
+      refresh_calls()
+    })
+
+    output$sos_card <- renderUI({
+      calls <- my_calls()
+      last <- if (length(calls) > 0) calls[[1]] else NULL
+      status_line <- NULL
+      if (!is.null(last) && last$status != "resolved") {
+        when <- format(parse_api_time(last$created_at), "%H:%M")
+        status_line <- if (last$status == "open")
+          div(style = "font-size:18px; color:#c62828; font-weight:bold",
+              paste0("Help requested at ", when, " (", EMERGENCY_LABELS[[last$kind]], "). ",
+                     "Waiting for the control room..."))
+        else
+          div(style = "font-size:18px; color:#2e7d32; font-weight:bold",
+              paste0("The control room has seen your call (", last$acknowledged_by_name,
+                     "). Help is being arranged."))
+      }
+      div(class = "card", style = "border-left:6px solid #c62828",
+        fluidRow(
+          column(8,
+            div(class = "card-title", "Emergency"),
+            status_line,
+            if (is.null(status_line))
+              div(style = "color:#777", "In an accident, a medical problem, a robbery or a fire, press SOS.",
+                  "The control room is alerted at once and calls for help.")),
+          column(4, style = "text-align:right; padding-top:6px",
+                 actionButton(session$ns("sos"), "SOS", class = "btn-danger sos-btn"))
+        )
+      )
+    })
+
+    observeEvent(input$sos, {
+      ns <- session$ns
+      kind_button <- function(kind, label, cls = "btn-danger")
+        actionButton(ns(paste0("sos_", kind)), label, class = paste(cls, "sos-kind"))
+      showModal(modalDialog(
+        title = "What happened?",
+        kind_button("accident", "Accident"),
+        kind_button("medical", "Medical emergency"),
+        kind_button("fire", "Fire"),
+        kind_button("robbery", "Robbery - silent alarm", "btn-warning"),
+        kind_button("sos", "Other / just send help", "btn-default"),
+        p(style = "color:#777; margin-top:10px",
+          "The control room is alerted immediately. A robbery alarm makes no sound in the car."),
+        footer = modalButton("Cancel"), easyClose = TRUE
+      ))
+    })
+    send_sos <- function(kind) {
+      removeModal()
+      tryCatch({
+        api_my_sos(kind)
+        showNotification(if (kind == "robbery") "Silent alarm sent." else
+                           "Help requested. The control room has been alerted.",
+                         type = if (kind == "robbery") "default" else "warning", duration = 8)
+        refresh_calls()
+      }, error = function(e) showNotification(conditionMessage(e), type = "error", duration = 10))
+    }
+    for (k in c("accident", "medical", "fire", "robbery", "sos")) {
+      local({
+        kind <- k
+        observeEvent(input[[paste0("sos_", kind)]], send_sos(kind), ignoreInit = TRUE)
+      })
+    }
 
     # ---------- my data ----------
     me <- reactive({

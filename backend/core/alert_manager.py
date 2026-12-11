@@ -37,6 +37,12 @@ CLIPS = {
     "Drinking": "drinking.wav",
 }
 
+# Announcements, played at once whatever else is playing (see announce())
+ANNOUNCEMENTS = {
+    "not_responding": "not_responding.wav",   # "No response. Help has been requested."
+    "sos": "sos.wav",                         # "Help has been requested."
+}
+
 # Same order of danger as the driving score weights
 PRIORITY = {"Drowsy": 3.0, "Using Phone": 2.0, "Distracted": 1.5, "Eating": 1.0, "Drinking": 1.0}
 
@@ -54,6 +60,7 @@ class AlertManager:
 
         self._last_alert_time = -1e9
         self._last_key = None
+        self._quiet_until = -1e9                      # an announcement is playing until ...
         self._clip_seconds = {}                       # behavior -> length of its clip
 
         if self.mode == "voice":
@@ -77,6 +84,8 @@ class AlertManager:
 
         key = behavior if behavior in CLIPS else state
         now = time.monotonic()
+        if now < self._quiet_until:
+            return False
 
         if self.mode == "voice":
             if not self._voice_due(key, now):
@@ -115,6 +124,27 @@ class AlertManager:
                 self._beep(key)
         except Exception as e:
             print(f"Audio alert error: {e}")
+
+    def announce(self, name):
+        """Plays an announcement (e.g. 'not_responding') at once. Long beeps if the
+        clip is missing. Alerts wait until it has finished."""
+        if not self.sound_enabled:
+            return
+        path = self.voices_dir / ANNOUNCEMENTS.get(name, "")
+        length = self._wav_length(path) if name in ANNOUNCEMENTS else None
+        try:
+            if self.mode == "voice" and length is not None:
+                winsound.PlaySound(str(path), winsound.SND_FILENAME | winsound.SND_ASYNC)
+            else:
+                for _ in range(3):
+                    winsound.Beep(1000, 400)
+                    time.sleep(0.1)
+                length = 1.5
+        except Exception as e:
+            print(f"Audio alert error: {e}")
+            return
+        # alerts must not cut the announcement off
+        self._quiet_until = time.monotonic() + length + 0.3
 
     @staticmethod
     def _beep(key):

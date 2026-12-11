@@ -37,6 +37,13 @@ A driver logs in to the dashboard and presses **Start session**. The camera then
   - **not verified**: no enrolled driver matched within 30 seconds.
 - Sessions that are not verified get **no driving score** until an admin decides who drove (*Admin → Sessions to review*).
 
+### Emergencies (SOS)
+- **SOS button** in *My dashboard*: Accident, Medical emergency, Fire, Robbery (silent alarm) or Other.
+- **S key** in the camera window sends an SOS.
+- **Driver not responding:** if the driver's eyes stay closed for 25 seconds despite the alerts, the camera asks for help automatically and announces it.
+- The alarm appears at the top of **every page** of admins and observers, with a short sound and the number to call. They mark it **Seen** (the driver sees that help is coming) and **Resolved**. The system never calls emergency numbers itself.
+- *Admin → Emergency history* lists every call.
+
 ### Web Dashboard
 - **Live Monitor**: shows whether a session is live (driver, face check, running time), the current behavior, and the recent risky events.
 - **Overview, Statistics, Session Explorer**: charts, statistical tests and session details.
@@ -254,7 +261,7 @@ The launcher checks the environment, the `.env` file, the database, the model fi
 
 To watch a session live on the same computer, open a **second browser tab**, log in as admin or observer, and open **Live Monitor**. Each tab has its own login.
 
-In the camera window, **c** calibrates the head pose (look straight ahead) and **q** closes the camera program.
+In the camera window, **c** calibrates the head pose (look straight ahead), **s** sends an SOS, and **q** closes the camera program.
 
 ## Statistics
 

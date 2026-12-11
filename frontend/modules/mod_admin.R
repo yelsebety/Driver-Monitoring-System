@@ -66,6 +66,11 @@ admin_ui <- function(id) {
     DTOutput(ns("review_table")),
     uiOutput(ns("review_actions")),
     hr(),
+    h4("Emergency history"),
+    helpText("Every call for help: the SOS button, the S key on the camera, and the automatic",
+             "'driver not responding' alarm. Open ones also appear at the top of every page."),
+    DTOutput(ns("emergency_table")),
+    hr(),
     h4("Delete a session"),
     helpText("Removes a finished session and all its events for good, for example a test",
              "or a recording made by mistake. It cannot be undone."),
@@ -100,7 +105,7 @@ admin_ui <- function(id) {
   )
 }
 
-admin_server <- function(id) {
+admin_server <- function(id, versions = NULL) {
   moduleServer(id, function(input, output, session) {
     ns <- session$ns
     changed <- reactiveVal(0)               # bumps after every change, to reload
@@ -429,6 +434,32 @@ admin_server <- function(id) {
     observeEvent(input$review_keep, decide(chosen_review()$driver_id))
     observeEvent(input$review_move, decide(chosen_review()$observed_driver_id))
     observeEvent(input$review_other_btn, decide(input$review_other))
+
+    # ---------- emergency history ----------
+    output$emergency_table <- renderDT({
+      input$refresh
+      if (is.null(versions)) invalidateLater(10000) else versions$emergencies()
+      req(api_up())
+      e <- tryCatch(api_emergencies("all", limit = 200), error = function(err) NULL)
+      validate(need(!is.null(e) && nrow(e) > 0, "No emergencies so far."))
+      t <- function(x) ifelse(is.na(x), "", format(parse_api_time(x), "%Y-%m-%d %H:%M"))
+      shown <- data.frame(
+        When = t(e$created_at),
+        Type = unname(EMERGENCY_LABELS[e$kind]),
+        Driver = ifelse(is.na(e$driver_name), "Unknown", e$driver_name),
+        Session = ifelse(is.na(e$session_code), "", e$session_code),
+        From = c(driver_button = "SOS button", camera_key = "S key", automatic = "Automatic")[e$source],
+        Status = e$status,
+        `Handled by` = ifelse(is.na(e$acknowledged_by_name), "", e$acknowledged_by_name),
+        Resolved = t(e$resolved_at),
+        Note = ifelse(is.na(e$note), "", e$note),
+        check.names = FALSE
+      )
+      datatable(shown, rownames = FALSE, selection = "none",
+                options = list(dom = "tp", pageLength = 10, ordering = FALSE)) |>
+        formatStyle("Status", color = styleEqual(c("open", "acknowledged", "resolved"),
+                                                 c("#c62828", "#ef6c00", "#2e7d32")))
+    })
 
     # ---------- permanent deletion ----------
     sessions_changed <- reactiveVal(0)

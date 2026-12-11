@@ -592,3 +592,99 @@ def test_delete_login_accounts_safely(client, admin):
     assert client.delete(f"/users/{uid}", headers=admin).status_code == 200
     me = client.get("/auth/me", headers=admin).json()["user_id"]
     assert client.delete(f"/users/{me}", headers=admin).status_code == 400
+
+# ---------------------------------------------------------------- emergencies (SOS)
+
+def test_driver_sos_reaches_the_staff_and_back(client, cam, admin, observer, drivers_with_logins):
+    me, d1 = drivers_with_logins["d1_login"], drivers_with_logins["d1"]
+    cam.poll()
+    client.post("/me/session/start", headers=me)
+    s = cam.start(cam.poll())
+
+    r = client.post("/me/emergency", headers=me, json={"kind": "accident"})
+    assert r.status_code == 201, r.text
+    e = r.json()
+    assert e["driver_id"] == d1["driver_id"] and e["session_code"] == s["session_code"]
+    assert e["status"] == "open" and "123" in e["call"]
+    again = client.post("/me/emergency", headers=me, json={"kind": "accident"}).json()
+    assert again["emergency_id"] == e["emergency_id"]                 # pressing twice = one alarm
+
+    open_now = client.get("/emergencies", headers=observer, params={"status": "open"}).json()
+    assert any(x["emergency_id"] == e["emergency_id"] for x in open_now)
+
+    seen = client.patch(f"/emergencies/{e['emergency_id']}", headers=observer,
+                        json={"status": "acknowledged", "note": "Called the driver"}).json()
+    assert seen["status"] == "acknowledged" and seen["acknowledged_by_name"] == "Test Observer"
+    mine = client.get("/me/emergencies", headers=me).json()[0]
+    assert mine["status"] == "acknowledged"                           # the driver sees it was seen
+    done = client.patch(f"/emergencies/{e['emergency_id']}", headers=admin, json={"status": "resolved"})
+    assert done.json()["status"] == "resolved" and done.json()["resolved_at"]
+    assert client.patch(f"/emergencies/{e['emergency_id']}", headers=admin,
+                        json={"status": "resolved"}).status_code == 409
+    cam.stop()
+
+
+def test_robbery_is_always_silent(client, drivers_with_logins):
+    e = client.post("/me/emergency", headers=drivers_with_logins["d2_login"], json={"kind": "robbery"}).json()
+    assert e["silent"] is True and e["call"].startswith("Police")
+
+
+def test_camera_reports_not_responding(client, cam, admin, drivers_with_logins):
+    cam.poll()
+    client.post("/me/session/start", headers=drivers_with_logins["d1_login"])
+    s = cam.start(cam.poll())
+    r = client.post("/emergencies/camera", headers=CAMERA,
+                    json={"kind": "not_responding", "session_id": s["session_id"],
+                          "details": "Eyes closed for 10 s despite the alerts"})
+    assert r.status_code == 201 and r.json()["source"] == "automatic"
+    assert r.json()["driver_name"] == "Start Test d1"
+    assert client.post("/emergencies/camera", headers=admin, json={"kind": "sos"}).status_code == 401
+    cam.stop()
+
+
+def test_emergency_permissions(client, admin, drivers_with_logins):
+    me = drivers_with_logins["d1_login"]
+    assert client.get("/emergencies", headers=me).status_code == 403
+    assert client.post("/me/emergency", headers=admin, json={"kind": "sos"}).status_code == 403
+    assert client.post("/me/emergency", headers=me, json={"kind": "party"}).status_code == 422
+
+
+def test_changes_counts_what_was_saved(client, cam, admin, drivers_with_logins):
+    """GET /changes: the dashboard reloads only when a counter it needs went up."""
+    me = drivers_with_logins["d2_login"]
+    assert client.get("/changes").status_code in (401, 403)              # needs a login
+    assert client.get("/changes", headers={"Authorization": "Bearer nonsense"}).status_code == 401
+
+    before = client.get("/changes", headers=me).json()
+    assert before["camera"].startswith("offline")
+    e = client.post("/me/emergency", headers=me, json={"kind": "medical"}).json()
+    after_sos = client.get("/changes", headers=admin).json()
+    assert after_sos["boot"] == before["boot"]
+    assert after_sos["emergencies"] == before.get("emergencies", 0) + 1
+    client.patch(f"/emergencies/{e['emergency_id']}", headers=admin, json={"status": "resolved"})
+    assert client.get("/changes", headers=me).json()["emergencies"] == after_sos["emergencies"] + 1
+
+    cam.poll()                                                    # the camera comes online
+    online = client.get("/changes", headers=me).json()
+    assert online["camera"].startswith("online") and online["camera"] != before["camera"]
+    client.post("/me/session/start", headers=me)
+    assert client.get("/changes", headers=me).json()["camera"].endswith(
+        drivers_with_logins["d2"]["driver_id"])                       # a Start is waiting
+    cam.start(cam.poll())
+    started = client.get("/changes", headers=me).json()
+    assert started["sessions"] > online.get("sessions", 0)
+    cam.events(n_normal=5)
+    assert client.get("/changes", headers=me).json()["behavior_events"] > \
+        started.get("behavior_events", 0)
+    cam.stop()
+
+
+def test_a_deactivated_driver_login_is_refused(client, admin):
+    d = new_driver(client, admin, "Soon Inactive")
+    email = f"inactive.{uuid.uuid4().hex[:6]}@start.example"
+    client.post("/users", headers=admin, json={"email": email, "password": "driver-pass-1",
+                                               "role": "driver", "driver_id": d["driver_id"]})
+    me = login(client, email, "driver-pass-1")
+    assert client.get("/auth/me", headers=me).status_code == 200
+    client.delete(f"/drivers/{d['driver_id']}", headers=admin)      # deactivates the profile
+    assert client.get("/auth/me", headers=me).status_code == 401

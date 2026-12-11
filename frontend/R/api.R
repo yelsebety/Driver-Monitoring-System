@@ -587,3 +587,67 @@ api_delete_driver <- function(driver_id, mode, confirm_name) {
 api_delete_user <- function(user_id) {
   api_delete(paste0("users/", user_id))
 }
+
+# ---------------------------------------------------------------------------
+# Emergencies (SOS). The system never calls emergency numbers itself: the
+# admin / observer sees the alarm and makes the call.
+# ---------------------------------------------------------------------------
+
+# Driver: ask for help. kind = "accident", "medical", "robbery", "fire" or "sos"
+api_my_sos <- function(kind = "sos", silent = FALSE) {
+  api_send("POST", "me/emergency", list(kind = kind, silent = silent))
+}
+
+# Driver: my latest calls for help (newest first), as a list of lists
+api_my_emergencies <- function(limit = 3) {
+  res <- api_get("me/emergencies", query = list(limit = limit), timeout_seconds = 5)
+  if (length(res) == 0) return(list())
+  lapply(seq_len(nrow(res)), function(i) as.list(res[i, , drop = FALSE]))
+}
+
+# Staff: calls for help. status = "active" (open or being handled), "open" or "all"
+api_emergencies <- function(status = "active", limit = 100) {
+  res <- api_get("emergencies", query = list(status = status, limit = limit), timeout_seconds = 5)
+  if (length(res) == 0) return(NULL)
+  res <- as.data.frame(res, stringsAsFactors = FALSE)
+  for (col in c("driver_name", "session_code", "details", "note", "acknowledged_by_name",
+                "acknowledged_at", "resolved_at")) {
+    if (is.null(res[[col]])) res[[col]] <- NA_character_
+  }
+  res
+}
+
+# Staff: "acknowledged" (someone is handling it) or "resolved"
+api_update_emergency <- function(emergency_id, status, note = NULL) {
+  body <- list(status = status)
+  if (!is.null(note) && nzchar(trimws(note))) body$note <- trimws(note)
+  api_send("PATCH", paste0("emergencies/", emergency_id), body)
+}
+
+EMERGENCY_LABELS <- c(accident = "Accident", medical = "Medical emergency", robbery = "Robbery",
+                      fire = "Fire", sos = "SOS", not_responding = "Driver not responding")
+
+# ---------------------------------------------------------------------------
+# What changed? (GET /changes)
+# ---------------------------------------------------------------------------
+# A tiny answer from the API's memory (no database): counters that go up when
+# emergencies, sessions or events are saved, and the camera's state. The dashboard
+# asks this once a second and loads the real data ONLY when a counter changed.
+# NULL if the API cannot be reached.
+api_changes <- function() {
+  tryCatch(api_get("changes", timeout_seconds = 2), error = function(e) NULL)
+}
+
+# Turns the counters into 3 short "versions" (text). A version changes only when
+# something it depends on changed:
+#   emergencies  a call for help was made, seen or resolved
+#   sessions     a session started / ended / was checked, or the camera changed
+#   live         the above, or new events arrived (for the Live Monitor)
+change_versions <- function(ch) {
+  n <- function(x) if (is.null(x)) 0 else x
+  list(
+    emergencies = paste(ch$boot, n(ch$emergencies)),
+    sessions = paste(ch$boot, n(ch$sessions), ch$camera),
+    live = paste(ch$boot, n(ch$sessions), n(ch$behavior_events), ch$camera)
+  )
+}

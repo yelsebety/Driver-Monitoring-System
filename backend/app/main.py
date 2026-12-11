@@ -10,12 +10,14 @@ Then open in the browser:
 from fastapi import FastAPI, HTTPException, Depends
 from sqlalchemy import text
 
+from backend.app import changes
 from backend.app.database import engine
 from backend.app.routers import (
     auth,
     camera_control,
     dashboard,
     deletion,
+    emergencies,
     drivers,
     face_embeddings,
     me,
@@ -41,12 +43,14 @@ app.include_router(auth.router)
 app.include_router(drivers.router)
 app.include_router(camera_control.router)   # before sessions: /sessions/review is not a session id
 app.include_router(deletion.router)
+app.include_router(emergencies.router)
 app.include_router(sessions.router)
 app.include_router(face_embeddings.router)
 app.include_router(dashboard.router)
 app.include_router(users.router)
 app.include_router(me.router)
 app.include_router(scores.router)
+app.include_router(changes.router)        # GET /changes: what changed (for the dashboard)
 
 
 # ---------------------------------------------------------------------------
