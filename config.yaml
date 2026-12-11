@@ -36,7 +36,10 @@ behavior_classifier:
 
 alert_manager:
   sound_enabled: true          # set to false if the audio library fails
-  cooldown_seconds: 3.0        # minimum seconds between repeated audio alarms
+  mode: voice                  # voice = spoken messages (sounds/alerts/*.wav), beep = beeps
+  voices_dir: sounds/alerts    # make the clips: python scripts/make_voice_alerts.py
+  repeat_seconds: 5.0          # voice: the same message again after this many seconds
+  cooldown_seconds: 3.0        # beep: minimum seconds between repeated beeps
 
 logging:
   sessions_dir: data/sessions

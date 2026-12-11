@@ -252,6 +252,9 @@ def main():
             alert_mgr = AlertManager(
                 sound_enabled=alert_cfg["sound_enabled"],
                 cooldown_seconds=alert_cfg["cooldown_seconds"],
+                mode=alert_cfg.get("mode", "voice"),
+                voices_dir=alert_cfg.get("voices_dir", "sounds/alerts"),
+                repeat_seconds=alert_cfg.get("repeat_seconds", 5.0),
             )
 
             print(f"[SESSION] Session {logger.session_id} is active.")
@@ -532,7 +535,7 @@ def main():
                 regions
             )
 
-            alert_mgr.trigger(state)
+            alert_mgr.trigger(state, classifier.behavior)
 
             # ---------------------------------------------
             # SAVE RESULT TO SESSION CSV AND API

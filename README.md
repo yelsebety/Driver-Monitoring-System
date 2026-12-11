@@ -15,7 +15,7 @@ A driver logs in to the dashboard and presses **Start session**. The camera then
 - Detects distraction (head turned away or face missing).
 - Detects mobile phone use, eating and drinking (YOLOv8 object detection).
 - Estimates head pose.
-- Gives visual and audio alerts.
+- Gives visual alerts and **spoken alerts** for each behavior ("Wake up! Wake up!", "Put the phone down", ...), or beeps.
 - Records a behavior event about once per second, and immediately when the behavior changes.
 
 ### Driver Sessions (Start / End)
@@ -207,7 +207,15 @@ Two face models are not stored in git because of their size. Download them from 
 
 `models/face_landmarker.task` is already in the repository. The YOLO model `yolov8s.pt` downloads by itself the first time the camera program runs, if it is missing.
 
-### 8. Install the R packages
+### 8. Make the spoken alerts
+
+```powershell
+python scripts/make_voice_alerts.py
+```
+
+This creates `sounds/alerts/*.wav` with Windows' own speech voices (no download). `--list-voices` shows the voices on the PC, and `--voice "Name"` picks one. To use your own voice or another language, record WAV files with the same names instead. Without the clips, the system beeps. `alert_manager.mode` in `config.yaml` switches between `voice` and `beep`.
+
+### 9. Install the R packages
 
 In R:
 

@@ -136,6 +136,9 @@ def test_object_far_from_the_driver_is_ignored(clock):
 
 # ---------------------------------------------------------------- alerts
 
+import wave                                                             # noqa: E402
+
+
 @pytest.fixture
 def beeps(monkeypatch):
     played = []
@@ -144,25 +147,104 @@ def beeps(monkeypatch):
     return played
 
 
+@pytest.fixture
+def alert_clock(monkeypatch):
+    c = FakeClock()
+    monkeypatch.setattr(alert_module.time, "monotonic", c)
+    return c
+
+
+@pytest.fixture
+def voices(tmp_path, monkeypatch):
+    """Voice clips of known length in a temporary folder; records what is played."""
+    folder = tmp_path / "alerts"
+    folder.mkdir()
+    lengths = {"drowsy.wav": 3.0, "phone.wav": 2.0, "distracted.wav": 1.5,
+               "eating.wav": 1.5, "drinking.wav": 1.5}
+    for name, seconds in lengths.items():
+        with wave.open(str(folder / name), "wb") as w:
+            w.setnchannels(1); w.setsampwidth(2); w.setframerate(8000)
+            w.writeframes(b"\x00\x00" * int(8000 * seconds))
+    played = []
+    monkeypatch.setattr(alert_module, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(alert_module.winsound, "PlaySound",
+                        lambda path, flags: played.append(path.split("/")[-1].split("\\")[-1]),
+                        raising=False)
+    monkeypatch.setattr(alert_module.winsound, "SND_FILENAME", 0x20000, raising=False)
+    monkeypatch.setattr(alert_module.winsound, "SND_ASYNC", 0x1, raising=False)
+    return played
+
+
+def voice_manager():
+    return AlertManager(mode="voice", voices_dir="alerts", repeat_seconds=5.0)
+
+
 def test_normal_state_never_alerts(beeps):
-    assert AlertManager().trigger("Normal") is False
+    assert AlertManager(mode="beep").trigger("Normal") is False
     assert beeps == []
 
 
-def test_alert_sounds_and_respects_the_cooldown(monkeypatch, beeps):
-    clock = FakeClock()
-    monkeypatch.setattr(alert_module.time, "monotonic", clock)
-    m = AlertManager(cooldown_seconds=3.0)
-    clock.now = 10.0
+def test_beep_mode_sounds_and_respects_the_cooldown(alert_clock, beeps):
+    m = AlertManager(mode="beep", cooldown_seconds=3.0)
+    alert_clock.now = 10.0
     assert m.trigger("Drowsy") is True
     assert beeps == [2500, 2500, 2500]          # 3 urgent high beeps
-    clock.now = 11.0
+    alert_clock.now = 11.0
     assert m.trigger("Drowsy") is False         # still in the cooldown
-    clock.now = 13.5
+    alert_clock.now = 13.5
     assert m.trigger("Distracted") is True
     assert beeps[3:] == [1500, 1500]            # 2 warning beeps
 
 
-def test_sound_can_be_turned_off(beeps):
-    assert AlertManager(sound_enabled=False).trigger("Drowsy") is True
-    assert beeps == []
+def test_sound_can_be_turned_off(beeps, voices):
+    assert AlertManager(sound_enabled=False, mode="beep").trigger("Drowsy") is True
+    assert AlertManager(sound_enabled=False, mode="voice", voices_dir="alerts").trigger("Drowsy") is True
+    assert beeps == [] and voices == []
+
+
+@pytest.mark.parametrize("state, behavior, clip", [
+    ("Drowsy", "Drowsy", "drowsy.wav"),
+    ("Distracted", "Using Phone", "phone.wav"),
+    ("Distracted", "Distracted", "distracted.wav"),
+    ("Distracted", "Eating", "eating.wav"),
+    ("Distracted", "Drinking", "drinking.wav"),
+])
+def test_each_behavior_has_its_own_message(alert_clock, voices, beeps, state, behavior, clip):
+    assert voice_manager().trigger(state, behavior) is True
+    assert voices == [clip] and beeps == []
+
+
+def test_the_same_message_repeats_every_5_seconds(alert_clock, voices):
+    m = voice_manager()
+    for t in (0.0, 1.0, 3.0, 4.9, 5.0, 7.0, 10.0):
+        alert_clock.now = t
+        m.trigger("Drowsy", "Drowsy")
+    assert voices == ["drowsy.wav"] * 3             # at 0, 5 and 10 s
+
+
+def test_a_more_dangerous_behavior_interrupts(alert_clock, voices):
+    m = voice_manager()
+    alert_clock.now = 0.0
+    m.trigger("Distracted", "Eating")
+    alert_clock.now = 0.5
+    m.trigger("Drowsy", "Drowsy")                   # more dangerous: at once
+    assert voices == ["eating.wav", "drowsy.wav"]
+
+
+def test_a_less_dangerous_behavior_waits_for_the_message_to_finish(alert_clock, voices):
+    m = voice_manager()
+    alert_clock.now = 0.0
+    m.trigger("Drowsy", "Drowsy")                   # 3-second clip
+    alert_clock.now = 1.0
+    m.trigger("Distracted", "Using Phone")
+    assert voices == ["drowsy.wav"]
+    alert_clock.now = 3.5
+    m.trigger("Distracted", "Using Phone")
+    assert voices == ["drowsy.wav", "phone.wav"]
+
+
+def test_a_missing_clip_falls_back_to_beeps(alert_clock, voices, beeps, tmp_path):
+    (tmp_path / "alerts" / "phone.wav").unlink()
+    m = voice_manager()
+    assert m.trigger("Distracted", "Using Phone") is True
+    assert voices == [] and beeps == [1500, 1500]
