@@ -277,7 +277,7 @@ It asks for a dashboard email and password (admin or observer), or uses `DMS_EMA
 - a Poisson model of the rate of risky events per minute;
 - a driver comparison of the driving scores: Kruskal-Wallis, Welch ANOVA, and pairwise Wilcoxon tests with Holm correction.
 
-The dashboard's **Statistics** tab shows the same results and can re-run the script. `scripts/run_evaluation.R` compares the detections with hand-labeled ground truth (`data/ground_truth.csv`).
+The dashboard's **Statistics** tab (`frontend/modules/mod_statistics.R`) shows the results as a page: a summary strip (sessions, readings, risky events, how many tests found a real difference), then one card per test with the question, a badge (significant or not), the answer in plain words, a chart, the exact numbers and the detail tables, and the limitations. **Re-run statistics** runs the script again with the current data; **Download full report** gives `statistics_summary.txt`. For the page the script also writes `stats_results.csv`, `stats_info.csv`, `stats_limitations.txt` and `stats_chart_<n>.png`. `scripts/run_evaluation.R` compares the detections with hand-labeled ground truth (`data/ground_truth.csv`).
 
 If `Rscript` is not recognized in the terminal, use its full path, for example `& "C:\Program Files\R\R-4.4.1\bin\Rscript.exe" scripts/run_statistics.R`.
 

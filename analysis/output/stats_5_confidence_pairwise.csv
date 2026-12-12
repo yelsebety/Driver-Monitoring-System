@@ -1,16 +1,16 @@
 "Behavior_1","Behavior_2","p_holm","Significant"
-"Drowsy","Normal",0.231,FALSE
-"Distracted","Normal",0.00188,TRUE
-"Using Phone","Normal",4.38e-07,TRUE
-"Eating","Normal",7.22e-07,TRUE
-"Drinking","Normal",0.0109,TRUE
-"Distracted","Drowsy",5.53e-05,TRUE
-"Using Phone","Drowsy",3.45e-08,TRUE
-"Eating","Drowsy",1.6e-09,TRUE
-"Drinking","Drowsy",0.00933,TRUE
-"Using Phone","Distracted",0.231,FALSE
-"Eating","Distracted",8.68e-05,TRUE
-"Drinking","Distracted",0.231,FALSE
-"Eating","Using Phone",3e-04,TRUE
-"Drinking","Using Phone",0.231,FALSE
-"Drinking","Eating",0.0539,FALSE
+"Drowsy","Normal",0.245,FALSE
+"Distracted","Normal",8.43e-23,TRUE
+"Using Phone","Normal",2.13e-32,TRUE
+"Eating","Normal",1.81e-09,TRUE
+"Drinking","Normal",0.000188,TRUE
+"Distracted","Drowsy",2.61e-10,TRUE
+"Using Phone","Drowsy",1.88e-17,TRUE
+"Eating","Drowsy",3.36e-09,TRUE
+"Drinking","Drowsy",0.000198,TRUE
+"Using Phone","Distracted",0.0366,TRUE
+"Eating","Distracted",2.19e-05,TRUE
+"Drinking","Distracted",0.0144,TRUE
+"Eating","Using Phone",0.000556,TRUE
+"Drinking","Using Phone",0.0366,TRUE
+"Drinking","Eating",0.487,FALSE

@@ -1,0 +1,6 @@
+Rows are logged about once per second, so consecutive rows are correlated; row-level tests (5, 6, 7) treat them as independent and p-values may be optimistic.
+Sessions were recorded by the project team, not a random sample of drivers.
+The classifier output flickers (median episode = 1 s), which splits one real action into several short episodes and inflates event counts and rates (tests 1-4).
+Normal confidence measures 'distance from triggering a rule', while the other behaviors use rule strength or YOLO confidence, so confidence values are not on exactly the same scale.
+Labels are the system's predictions, not verified ground truth.
+Driving-score weights (drowsy 3, phone 2, distracted 1.5, eating/drinking 1) are a design choice, not estimated from crash data; with few sessions per driver the driver tests are weak.

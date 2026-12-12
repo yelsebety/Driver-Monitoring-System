@@ -1,51 +1,53 @@
 DRIVER MONITORING SYSTEM - INFERENTIAL STATISTICS
-Generated: 2026-12-03 23:02
+Generated: 2026-12-12 12:54
 Data source: database (Neon, through FastAPI)
-Sessions analysed: S01, S08649481, S22, S28, S29, S30, S31, S32, S33, S34, S35, S89926518, S89926519, S89926520, S89926521, S89926522
-Rows: 660   Episodes: 114   Risky episodes: 55   Significance level: 0.05
+Sessions analysed: S01, S22, S28, S29, S30, S31, S32, S33, S34, S35, S36, S37, S38, S39, S40, S41, S42, S43, S44, S45, S46, S47, S48, S49, S50, S51, S52
+Rows: 2153   Episodes: 293   Risky episodes: 143   Significance level: 0.05
 
 1. FREQUENCY OF RISKY BEHAVIORS
-Chi-square goodness-of-fit: X2(4) = 48.55, p < 0.001
+Chi-square goodness-of-fit: X2(4) = 125.78, p < 0.001
 -> Risky behaviors are NOT equally frequent. Most common: Drowsy.
 
 2. SESSION x BEHAVIOR (risky episodes)
-Chi-square test of independence (Monte Carlo, B = 10000): X2 = 52.23, p = 0.150, Cramer's V = 0.49
+Chi-square test of independence (Monte Carlo, B = 10000): X2 = 83.61, p = 0.590, Cramer's V = 0.38
 -> No evidence that sessions differ in their mix of risky behaviors. Effect size is medium.
 
 3. RATE OF RISKY EVENTS PER SESSION (Poisson GLM)
-   Left out (too short to have a rate): S01, S08649481, S89926518
-Overall rate: 4.84 risky events per minute.
-Likelihood-ratio test (session effect): Chi2(12) = 33.84, p < 0.001
-Dispersion of the equal-rate model = 2.85 (values well above 1 mean extra session-to-session variation).
+   Left out (too short to have a rate): S01
+Overall rate: 3.78 risky events per minute.
+Likelihood-ratio test (session effect): Chi2(25) = 74.40, p < 0.001
+Dispersion of the equal-rate model = 3.34 (values well above 1 mean extra session-to-session variation).
 -> Sessions differ in how often risky events happen.
 
 4. EPISODE DURATION BY BEHAVIOR
-Kruskal-Wallis: H(4) = 4.62, p = 0.329, epsilon^2 = 0.09
+Kruskal-Wallis: H(4) = 8.04, p = 0.090, epsilon^2 = 0.06
 -> No evidence that episode length differs between behaviors.
 
 5. CONFIDENCE SCORE BY BEHAVIOR
 Shapiro-Wilk: 4 of 6 behaviors are not normally distributed -> use non-parametric tests.
-Kruskal-Wallis: H(5) = 85.53, p < 0.001, epsilon^2 = 0.13
--> Confidence differs between behaviors; 10 of 15 pairs differ after Holm correction.
+Kruskal-Wallis: H(5) = 261.80, p < 0.001, epsilon^2 = 0.12
+-> Confidence differs between behaviors; 13 of 15 pairs differ after Holm correction.
 
 6. TIME PATTERN (logistic regression)
-Risky ~ Minutes + Session: odds ratio per minute = 1.33 (95% CI 0.86-2.06), p = 0.196
--> No evidence that risky behavior becomes more or less likely over the session.
-First vs second half: risky 33.4% vs 38.3%, X2(1) = 1.51, p = 0.220
+Risky ~ Minutes + Session: odds ratio per minute = 1.22 (95% CI 1.07-1.39), p = 0.003
+-> Risk increases as a session goes on (controlling for session).
+First vs second half: risky 22.9% vs 25.5%, X2(1) = 1.90, p = 0.168
    Note: the halves test pools all sessions; the logistic model controls for session, so if they disagree, trust the logistic model (the difference comes from which sessions are long).
 
 7. EAR: DROWSY vs NORMAL
-Mann-Whitney U = 60179, p < 0.001, rank-biserial r = 0.86
-Welch t-test (for comparison): t = 23.21, p < 0.001, mean difference = 0.106
+Mann-Whitney U = 450595, p < 0.001, rank-biserial r = 0.87
+Welch t-test (for comparison): t = 39.01, p < 0.001, mean difference = 0.136
 -> EAR is significantly lower in Drowsy rows: the EAR rule separates the two states.
 
 8. DRIVER COMPARISON (driving score per session)
-   Yassin               rank #1     score 28.2  95% CI 0.0-97.2  (3 scored sessions)
-   Ali Ahmed            not ranked  score 75.5  95% CI -  (1 scored sessions)
+   Ali Ahmed            rank #1     score 59.5  95% CI 37.7-81.4  (12 scored sessions)
+   Yassin               rank #2     score 11.5  95% CI 0.0-33.9  (4 scored sessions)
    Mahmoud              not ranked  score -  95% CI -  (0 scored sessions)
    radwan               not ranked  score -  95% CI -  (0 scored sessions)
    Test Driver          not ranked  score -  95% CI -  (0 scored sessions)
-   Tests skipped: at least 2 drivers with 2 or more scored sessions are needed.
+   Kruskal-Wallis: H = 4.79, df = 1, p = 0.029, epsilon-squared = 0.32
+   Welch ANOVA: F = 15.56, p = 0.002
+   -> The drivers' scores differ more than chance would explain.
 
 LIMITATIONS
 - Rows are logged about once per second, so consecutive rows are correlated; row-level tests (5, 6, 7) treat them as independent and p-values may be optimistic.

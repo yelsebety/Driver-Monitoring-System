@@ -19,7 +19,7 @@
 #                      (A driver starts it from My dashboard: open a second tab,
 #                      log in there as admin or observer and watch it here.)
 #   Overview         - the 6 analysis charts, for the driver and sessions you pick
-#   Statistics       - results of scripts/run_statistics.R (+ a button to re-run it)
+#   Statistics       - the 8 statistical tests as cards with charts (frontend/modules/mod_statistics.R)
 #   Session Explorer - one session as a timeline and a table
 #   Drivers          - registered drivers, from the database (needs uvicorn running)
 #   Driver Dashboard - one driver's statistics, score, sessions and events, from the database
@@ -84,6 +84,7 @@ source(file.path(ROOT, "frontend", "modules", "mod_drivers.R"), local = TRUE)
 source(file.path(ROOT, "frontend", "modules", "mod_admin.R"), local = TRUE)
 source(file.path(ROOT, "frontend", "modules", "mod_my_dashboard.R"), local = TRUE)
 source(file.path(ROOT, "frontend", "modules", "mod_leaderboard.R"), local = TRUE)
+source(file.path(ROOT, "frontend", "modules", "mod_statistics.R"), local = TRUE)
 
 # ---------- user interface ----------
 ui <- fluidPage(
@@ -212,19 +213,8 @@ main_ui <- function(user) {
         )
       ),
 
-      # ---- 3. Statistics ----
-      tabPanel("Statistics",
-        br(),
-        p("Results of scripts/run_statistics.R. Press the button after recording new sessions."),
-        actionButton("st_run", "Re-run statistics", class = "btn-primary"),
-        br(), br(),
-        fluidRow(
-          column(6, imageOutput("st_ear", height = "auto")),
-          column(6, imageOutput("st_conf", height = "auto"))
-        ),
-        br(),
-        div(class = "summary-box", textOutput("st_summary"))
-      ),
+      # ---- 3. Statistics (frontend/modules/mod_statistics.R) ----
+      statistics_ui("st"),
 
       # ---- 4. Session explorer ----
       tabPanel("Session Explorer",
@@ -437,7 +427,7 @@ server <- function(input, output, session) {
       admin_server("adm", versions)                            # frontend/modules/mod_admin.R
       started$admin <- TRUE
     }
-    if (tab %in% c("Overview", "Statistics", "Session Explorer")) data_needed(TRUE)
+    if (tab %in% c("Overview", "Session Explorer")) data_needed(TRUE)
   })
 
   # All session data; reloaded by the button or after re-running statistics
@@ -654,43 +644,9 @@ server <- function(input, output, session) {
       comparison = plot_session_comparison(df))
   })
 
-  # ---------- 3. Statistics ----------
-  stats_version <- reactiveVal(0)
-  observeEvent(input$st_run, {
-    withProgress(message = "Running statistics...", {
-      old <- setwd(ROOT)
-      on.exit(setwd(old))
-      result <- tryCatch({
-        source("scripts/run_statistics.R", local = new.env())
-        "ok"
-      }, error = function(e) conditionMessage(e))
-    })
-    if (result == "ok") {
-      showNotification("Statistics updated.", type = "message")
-    } else {
-      showNotification(paste("Error:", result), type = "error", duration = NULL)
-    }
-    stats_version(stats_version() + 1)
-    reload(reload() + 1)
-  })
-
-  output$st_summary <- renderText({
-    stats_version()
-    path <- file.path(OUTPUT_DIR, "statistics_summary.txt")
-    if (!file.exists(path)) return("No results yet. Press 'Re-run statistics'.")
-    paste(readLines(path, warn = FALSE), collapse = "\n")
-  })
-
-  show_image <- function(name) {
-    renderImage({
-      stats_version()
-      path <- file.path(OUTPUT_DIR, name)
-      if (!file.exists(path)) return(list(src = "", alt = "Run the statistics first"))
-      list(src = path, width = "100%", alt = name)
-    }, deleteFile = FALSE)
-  }
-  output$st_ear <- show_image("stats_ear_boxplot.png")
-  output$st_conf <- show_image("stats_confidence_boxplot.png")
+  # ---------- 3. Statistics (frontend/modules/mod_statistics.R) ----------
+  # "Re-run statistics" also reloads the other tabs' data
+  statistics_server("st", OUTPUT_DIR, ROOT, on_updated = function() reload(isolate(reload()) + 1))
 
   # ---------- 4. Session explorer ----------
   se_data <- reactive({
