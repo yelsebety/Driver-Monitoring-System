@@ -29,7 +29,7 @@ api_down_message <- function() {
 # ---------------------------------------------------------------------------
 drivers_list_ui <- function(id) {
   ns <- NS(id)
-  tabPanel("Drivers", value = "drivers",
+  tabPanel("Drivers", value = "drivers", icon = icon("users"),
     br(),
     uiOutput(ns("api_status")),
     fluidRow(
@@ -44,7 +44,7 @@ drivers_list_ui <- function(id) {
 
 driver_dashboard_ui <- function(id) {
   ns <- NS(id)
-  tabPanel("Driver Dashboard", value = "driver_dashboard",
+  tabPanel("Driver Dashboard", value = "driver_dashboard", icon = icon("gauge-high"),
     br(),
     fluidRow(
       column(4, selectInput(ns("driver"), "Driver", choices = NULL)),

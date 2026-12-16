@@ -25,7 +25,7 @@
 
 admin_ui <- function(id) {
   ns <- NS(id)
-  tabPanel("Admin", value = "admin",
+  tabPanel("Admin", value = "admin", icon = icon("user-shield"),
     br(),
     uiOutput(ns("api_status")),
     fluidRow(

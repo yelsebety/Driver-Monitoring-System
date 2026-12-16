@@ -29,19 +29,19 @@ STATS_CSS <- "
   .st-head { display: flex; justify-content: space-between; align-items: flex-end;
              flex-wrap: wrap; gap: 10px; margin: 6px 0 14px 0; }
   .st-head h3 { margin: 0; }
-  .st-head .sub { color: #666; }
+  .st-head .sub { color: var(--text-muted, #666); }
   .st-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
               gap: 12px; margin-bottom: 14px; }
   .st-strip .card { margin-bottom: 0; }
   .st-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(480px, 1fr));
              gap: 16px; }
-  .st-card { background: white; border-radius: 10px; padding: 16px 18px;
-             box-shadow: 0 1px 3px rgba(0,0,0,.12); border-top: 5px solid #b0bec5; }
+  .st-card { background: var(--surface, white); border-radius: 16px; padding: 18px 20px;
+             border-top: 4px solid #b0bec5; }
   .st-card.sig { border-top-color: #1565c0; }
   .st-card.notsig { border-top-color: #9e9e9e; }
   .st-card.untested { border-top-color: #f9a825; }
   .st-q { display: flex; gap: 10px; align-items: flex-start; }
-  .st-num { background: #37474f; color: white; border-radius: 50%; min-width: 28px;
+  .st-num { background: var(--grad, #37474f); color: white; border-radius: 50%; min-width: 28px;
             height: 28px; text-align: center; line-height: 28px; font-weight: bold; }
   .st-q h4 { margin: 3px 0 0 0; font-size: 18px; }
   .st-badge { display: inline-block; border-radius: 12px; padding: 3px 12px; margin: 10px 0 6px 0;
@@ -50,22 +50,22 @@ STATS_CSS <- "
   .st-badge.notsig { background: #757575; }
   .st-badge.untested { background: #f9a825; color: #333; }
   .st-answer { font-size: 15px; margin: 4px 0 10px 0; }
-  .st-numbers { color: #666; font-size: 12.5px; margin-top: 6px; }
+  .st-numbers { color: var(--text-muted, #666); font-size: 12.5px; margin-top: 6px; }
   .st-card img { max-width: 100%; border-radius: 6px; }
   .st-card details, .st-help details { margin-top: 8px; }
-  .st-card summary, .st-help summary { cursor: pointer; color: #1565c0; }
+  .st-card summary, .st-help summary { cursor: pointer; color: var(--primary, #1565c0); font-weight: 600; }
   .st-table { border-collapse: collapse; font-size: 12.5px; margin: 8px 0 4px 0; width: 100%; }
-  .st-table th, .st-table td { border-bottom: 1px solid #e0e0e0; padding: 4px 8px; text-align: left; }
-  .st-table th { background: #f5f6f8; }
+  .st-table th, .st-table td { border-bottom: 1px solid var(--border, #e0e0e0); padding: 4px 8px; text-align: left; }
+  .st-table th { background: var(--surface-2, #f5f6f8); }
   .st-tablewrap { overflow-x: auto; max-height: 320px; overflow-y: auto; }
-  .st-help { background: #e3f2fd; border-radius: 8px; padding: 10px 16px; margin-bottom: 14px; }
-  .st-limits { background: #fff8e1; border-radius: 10px; padding: 14px 18px; margin: 16px 0; }
+  .st-help { background: var(--primary-soft, #e3f2fd); border-radius: 14px; padding: 10px 16px; margin-bottom: 14px; }
+  .st-limits { background: rgba(245, 158, 11, .12); border-radius: 14px; padding: 14px 18px; margin: 16px 0; }
   .st-limits li { margin-bottom: 4px; }
 "
 
 statistics_ui <- function(id) {
   ns <- NS(id)
-  tabPanel("Statistics",
+  tabPanel("Statistics", icon = icon("square-root-variable"),
     tags$head(tags$style(HTML(STATS_CSS))),
     div(class = "st-head",
       div(h3("Statistical analysis"),

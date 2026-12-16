@@ -228,12 +228,12 @@
 
   if (window.Shiny) {
     Shiny.addCustomMessageHandler("dms_camera_start", start);
-    Shiny.addCustomMessageHandler("dms_camera_stop", stop);
+    Shiny.addCustomMessageHandler("dms_camera_stop", function (m) { stop(); });
     Shiny.addCustomMessageHandler("dms_camera_send", function (m) { send(m.type); });
   } else {
     document.addEventListener("DOMContentLoaded", function () {
       Shiny.addCustomMessageHandler("dms_camera_start", start);
-      Shiny.addCustomMessageHandler("dms_camera_stop", stop);
+      Shiny.addCustomMessageHandler("dms_camera_stop", function (m) { stop(); });
       Shiny.addCustomMessageHandler("dms_camera_send", function (m) { send(m.type); });
     });
   }

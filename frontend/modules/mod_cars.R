@@ -14,7 +14,7 @@
 
 cars_ui <- function(id) {
   ns <- NS(id)
-  tabPanel("Cars", value = "cars",
+  tabPanel("Cars", value = "cars", icon = icon("car-side"),
     br(),
     uiOutput(ns("api_status")),
     fluidRow(

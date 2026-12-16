@@ -23,7 +23,7 @@
 
 my_dashboard_ui <- function(id) {
   ns <- NS(id)
-  tabPanel("My dashboard", value = "my_dashboard",
+  tabPanel("My dashboard", value = "my_dashboard", icon = icon("road"),
     br(),
     uiOutput(ns("session_card")),
     # The camera: OUTSIDE the session card, so redrawing the card never stops it

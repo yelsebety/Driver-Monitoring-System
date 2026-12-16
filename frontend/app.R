@@ -34,6 +34,11 @@
 #                      each driver's own detection settings,
 #                      and sessions where the driver was not recognized
 #
+# The look: frontend/www/dms_theme.css (one design for every page, light and dark
+# mode). The sun / moon button at the top right (and on the login page, and
+# "Dark mode" in the account menu) switches the whole system; the choice is
+# remembered in the browser. The first time, it follows the computer's setting.
+#
 # Uses only shiny, dplyr, ggplot2 and DT.
 
 library(shiny)
@@ -98,40 +103,18 @@ source(file.path(ROOT, "frontend", "modules", "mod_cars.R"), local = TRUE)
 
 # ---------- user interface ----------
 ui <- fluidPage(
-  tags$head(tags$style(HTML("
-    body { background: #f5f6f8; }
-    .card { background: white; border-radius: 8px; padding: 14px 18px; margin-bottom: 14px;
-            box-shadow: 0 1px 3px rgba(0,0,0,.12); }
-    .card-title { font-size: 13px; color: #777; text-transform: uppercase; }
-    .card-value { font-size: 28px; font-weight: bold; }
-    .alert-banner { padding: 18px; border-radius: 8px; font-size: 26px; font-weight: bold;
-                    text-align: center; color: white; margin: 10px 0 18px 0; }
-    .summary-box { background: white; padding: 16px; border-radius: 8px;
-                   font-family: monospace; white-space: pre-wrap; font-size: 13px; }
-    .login-box { max-width: 380px; margin: 90px auto; background: white; padding: 30px;
-                 border-radius: 10px; box-shadow: 0 2px 8px rgba(0,0,0,.15); }
-    .login-error { color: #c62828; margin-top: 12px; font-weight: bold; }
-    .login-hint { color: #999; font-size: 12px; margin-top: 18px; }
-    .topbar { display: flex; justify-content: space-between; align-items: center;
-              margin: 15px 0 10px 0; }
-    .topbar .who { color: #555; }
-    .role-badge { background: #37474f; color: white; border-radius: 10px;
-                  padding: 2px 10px; font-size: 12px; margin: 0 10px; }
-    .emergency { color: white; border-radius: 8px; padding: 12px 16px; margin-bottom: 8px; }
-    .emergency.open { background: #c62828; animation: sos-pulse 1s infinite alternate; }
-    .emergency.acknowledged { background: #ef6c00; }
-    .emergency .call { font-size: 20px; font-weight: bold; }
-    .emergency .btn { margin-left: 6px; }
-    @keyframes sos-pulse { from { box-shadow: 0 0 0 0 rgba(198,40,40,.9); }
-                           to { box-shadow: 0 0 18px 6px rgba(198,40,40,.4); } }
-    .sos-btn { font-size: 22px; font-weight: bold; padding: 14px 28px; }
-    .avatar { width: 38px; height: 38px; border-radius: 50%; object-fit: cover;
-              vertical-align: middle; margin-right: 8px; cursor: pointer; }
-    .avatar-letters { display: inline-flex; align-items: center; justify-content: center;
-                      background: #546e7a; color: white; font-weight: bold; font-size: 15px; }
-    .avatar-big { width: 120px; height: 120px; font-size: 44px; margin: 0 0 10px 0; cursor: default; }
-    .sos-kind { width: 100%; font-size: 18px; margin-bottom: 8px; padding: 12px; }
-  ")),
+  tags$head(
+    # the chosen theme is applied BEFORE the page is drawn (no white flash in dark mode)
+    tags$script(HTML("
+      (function() {
+        var t = null;
+        try { t = localStorage.getItem('dms_theme'); } catch (e) {}
+        if (!t) t = (window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches) ? 'dark' : 'light';
+        document.documentElement.setAttribute('data-theme', t);
+      })();
+    ")),
+    tags$meta(name = "viewport", content = "width=device-width, initial-scale=1"),
+    tags$link(rel = "stylesheet", href = "dms_theme.css"),   # frontend/www/dms_theme.css: the whole look
   # The camera in My dashboard (frontend/www/dms_camera.js)
   tags$script(src = "dms_camera.js"),
   # Emergency banner buttons, and a short alarm sound when a NEW emergency appears
@@ -171,46 +154,166 @@ ui <- fluidPage(
         else window.sessionStorage.removeItem('dms_token');
       } catch (e) {}
     });
-    $(document).on('click', '.avatar', function() { $('#my_photo').click(); });
+    // the account menu: open / close like a phone app (tap outside or Esc closes it)
+    $(document).on('click', '.acct-btn', function(e) {
+      e.stopPropagation();
+      var acct = $(this).closest('.acct');
+      acct.toggleClass('open');
+      $(this).attr('aria-expanded', acct.hasClass('open'));
+    });
+    $(document).on('click', function(e) {
+      if (!$(e.target).closest('.acct-menu').length) $('.acct.open').removeClass('open');
+    });
+    $(document).on('click', '.acct-item:not(.theme-item)', function() { $('.acct.open').removeClass('open'); });
+    // light / dark mode, for the whole system (remembered in this browser)
+    window.dmsToggleTheme = function() {
+      var h = document.documentElement;
+      var t = h.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+      h.classList.add('theme-anim');
+      h.setAttribute('data-theme', t);
+      try { localStorage.setItem('dms_theme', t); } catch (e) {}
+      setTimeout(function() { h.classList.remove('theme-anim'); }, 450);
+    };
+    $(document).on('click', '.theme-btn, .theme-item', function(e) { e.preventDefault(); dmsToggleTheme(); });
+    // the thin bar at the top while the dashboard is working
+    $(function() { $('body').append('<div id=\"dms-busy\"></div>'); });
+    $(document).on('keydown', function(e) { if (e.key === 'Escape') $('.acct.open').removeClass('open'); });
+    Shiny.addCustomMessageHandler('dms_photo_modal', function(msg) {
+      setTimeout(function() { $('#shiny-modal .modal-dialog').addClass('photo-modal'); }, 0);
+    });
+    // the picture window: show the chosen picture at once, before it is saved
+    // (capture phase: runs before Shiny starts the upload and empties the file box)
+    document.addEventListener('change', function(e) {
+      if (!e.target || e.target.id !== 'photo_file') return;
+      var f = e.target.files && e.target.files[0];
+      if (!f || !f.type.match(/^image\\//)) return;
+      var r = new FileReader();
+      r.onload = function(ev) {
+        $('#photo-preview').html('<img class=\"avatar avatar-big\" src=\"' + ev.target.result + '\">');
+        $('#photo_save').prop('disabled', false).addClass('btn-primary');
+      };
+      r.readAsDataURL(f);
+    }, true);
   "))),
   uiOutput("page")
 )
 
 # ---------- login page ----------
 login_ui <- function() {
-  div(class = "login-box",
-    h2("Driver Monitoring System"),
-    p("Please log in to continue."),
-    textInput("login_email", "Email", width = "100%"),
-    passwordInput("login_password", "Password", width = "100%"),
-    actionButton("login_btn", "Log in", class = "btn-primary", width = "100%"),
-    uiOutput("login_error"),
-    div(class = "login-hint", paste("API:", api_base_url()))
-  )
-}
-
-# ---------- the dashboard, shown after login ----------
-topbar_ui <- function(user) {
-  div(class = "topbar",
-    h2("Driver Monitoring System", style = "margin:0"),
-    div(class = "who",
-      uiOutput("my_avatar", inline = TRUE),
-      span(user$full_name),
-      span(class = "role-badge", user$role),
-      actionButton("my_photo", "My picture", class = "btn-sm"),
-      actionButton("change_pw", "Change password", class = "btn-sm"),
-      actionButton("logout", "Log out", class = "btn-sm")
+  feature <- function(ic, title, text)
+    div(class = "hero-feature", icon(ic), div(tags$b(title), tags$small(text)))
+  div(class = "login-wrap",
+    div(class = "login-hero",
+      brand_tag("Fleet safety console"),
+      div(
+        h1(class = "hero-title", "Every driver.", br(), tags$span("Every second."), br(), "Safer roads."),
+        p(class = "hero-text",
+          "Real-time detection of drowsiness, distraction and phone use, with face verification,",
+          "instant SOS alerts and statistics on every session."),
+        div(class = "hero-features",
+          feature("eye", "Drowsiness", "478 face points and the eye aspect ratio"),
+          feature("mobile-screen-button", "Phone, food, drinks", "Object detection with YOLOv8"),
+          feature("id-card", "Face verification", "The right driver in the right seat"),
+          feature("bell", "SOS and alerts", "Spoken warnings and a control-room alarm"))),
+      div(class = "hero-foot", "Advanced Statistics project \u00B7 Arab Academy for Science, Technology & Maritime Transport")
+    ),
+    div(class = "login-panel",
+      theme_button(),
+      div(class = "login-box",
+        h2("Welcome back"),
+        div(class = "lead-text", "Log in to your account to continue."),
+        textInput("login_email", "Email", width = "100%", placeholder = "you@company.com"),
+        passwordInput("login_password", "Password", width = "100%", placeholder = "Your password"),
+        actionButton("login_btn", "Log in", class = "btn-primary", width = "100%",
+                     icon = icon("arrow-right-to-bracket")),
+        uiOutput("login_error"),
+        div(class = "login-hint", span(class = "dot"), paste("Connected to", api_base_url()))
+      )
     )
   )
 }
 
-# The account's picture, or its initials in a circle when there is none
-avatar_tag <- function(photo, name, big = FALSE) {
-  cls <- paste("avatar", if (big) "avatar-big")
+# The logo: an eye in a rounded square
+LOGO_SVG <- HTML(paste0(
+  '<svg viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" ',
+  'stroke-linejoin="round"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/>',
+  '<circle cx="12" cy="12" r="3.2"/><circle cx="13.2" cy="10.8" r=".6" fill="white" stroke="none"/></svg>'))
+
+brand_tag <- function(subtitle = "Real-time driver safety") {
+  div(class = "brand",
+    div(class = "brand-logo", LOGO_SVG),
+    div(div(class = "brand-name", "Driver Monitoring System"),
+        div(class = "brand-sub", subtitle)))
+}
+
+# The light / dark button (a sun in light mode, a moon in dark mode)
+theme_button <- function() {
+  tags$button(class = "theme-btn", type = "button", title = "Light / dark mode",
+              `aria-label` = "Switch between light and dark mode",
+              icon("sun", class = "ico-sun"), icon("moon", class = "ico-moon"))
+}
+
+# ---------- the dashboard, shown after login ----------
+# At the top right: the account's round picture. Tapping it opens the account
+# menu (picture, password, log out), like the profile menu of a phone app.
+topbar_ui <- function(user) {
+  menu_item <- function(id, label, icon_name, cls = "")
+    actionButton(id, class = paste("acct-item", cls),
+                 label = tagList(span(class = "ico", icon(icon_name)), span(label),
+                                 if (cls != "danger") span(class = "chev", icon("chevron-right"))))
+  hour <- as.integer(format(Sys.time(), "%H"))
+  hello <- if (hour < 12) "Good morning" else if (hour < 18) "Good afternoon" else "Good evening"
+  first <- strsplit(trimws(user$full_name), "\\s+")[[1]][1]
+  div(class = "appbar",
+    brand_tag(switch(user$role, admin = "Fleet safety console \u00B7 Admin",
+                     observer = "Fleet safety console \u00B7 Observer", "My driving")),
+    div(class = "appbar-right",
+    div(class = "appbar-hello", div(class = "hi", paste0(hello, ", ", first)),
+        div(class = "date", format(Sys.Date(), "%A, %d %B %Y"))),
+    theme_button(),
+    div(class = "acct",
+      tags$button(class = "acct-btn", type = "button", title = "Your account",
+                  `aria-haspopup` = "true", `aria-expanded` = "false",
+        span(class = "ring", uiOutput("my_avatar", inline = TRUE), span(class = "online-dot"))),
+      div(class = "acct-menu", role = "menu",
+        div(class = "acct-head",
+          span(class = "ring", uiOutput("my_avatar_mid", inline = TRUE)),
+          div(
+            div(class = "acct-name", user$full_name),
+            div(class = "acct-email", user$email),
+            span(class = paste0("role-pill role-", user$role), user$role))),
+        div(class = "acct-sep"),
+        menu_item("my_photo", "Change picture", "camera"),
+        menu_item("change_pw", "Change password", "key"),
+        tags$button(type = "button", class = "btn acct-item theme-item",
+                    span(class = "ico", icon("circle-half-stroke")), span("Dark mode"), span(class = "switch")),
+        div(class = "acct-sep"),
+        menu_item("logout", "Log out", "right-from-bracket", "danger")
+      )
+    ))
+  )
+}
+
+app_footer <- function() {
+  div(class = "app-foot",
+      "Driver Monitoring System \u00B7 Advanced Statistics (EBA3201) \u00B7 Arab Academy")
+}
+
+# The account's picture, or its initials on a colour of its own (the same
+# name always gets the same colour) when there is no picture
+AVATAR_COLORS <- list(c("#4f5bd5", "#962fbf"), c("#fa7e1e", "#d62976"), c("#00a884", "#0b7a75"),
+                      c("#1e88e5", "#5e35b1"), c("#f4511e", "#fb8c00"), c("#43a047", "#1b5e20"),
+                      c("#e91e63", "#8e24aa"), c("#00acc1", "#3949ab"))
+avatar_tag <- function(photo, name, size = c("small", "mid", "big")) {
+  size <- match.arg(size)
+  cls <- paste("avatar", switch(size, small = "", mid = "avatar-mid", big = "avatar-big"))
   if (!is.null(photo)) return(tags$img(class = cls, src = photo, alt = name))
   words <- strsplit(trimws(name), "\\s+")[[1]]
   letters <- toupper(paste(substr(head(words, 2), 1, 1), collapse = ""))
-  span(class = paste(cls, "avatar-letters"), letters)
+  colors <- AVATAR_COLORS[[sum(utf8ToInt(name)) %% length(AVATAR_COLORS) + 1]]
+  span(class = paste(cls, "avatar-letters"),
+       style = sprintf("background: linear-gradient(135deg, %s, %s)", colors[1], colors[2]),
+       letters)
 }
 
 main_ui <- function(user) {
@@ -222,7 +325,7 @@ main_ui <- function(user) {
     tabsetPanel(
       id = "main_tabs",
       # ---- 1. Live monitor ----
-      tabPanel("Live Monitor",
+      tabPanel("Live Monitor", icon = icon("tower-broadcast"),
         br(),
         uiOutput("live_status"),
         uiOutput("live_banner"),
@@ -232,7 +335,7 @@ main_ui <- function(user) {
       ),
 
       # ---- 2. Overview charts ----
-      tabPanel("Overview",
+      tabPanel("Overview", icon = icon("chart-column"),
         br(),
         fluidRow(
           column(3,
@@ -261,7 +364,7 @@ main_ui <- function(user) {
       statistics_ui("st"),
 
       # ---- 4. Session explorer ----
-      tabPanel("Session Explorer",
+      tabPanel("Session Explorer", icon = icon("timeline"),
         br(),
         fluidRow(
           column(3, div(class = "card", selectInput("se_session", "Session", choices = NULL))),
@@ -279,7 +382,8 @@ main_ui <- function(user) {
       # ---- 7. Cars and 8. Admin: admins only ----
       if (is_admin) cars_ui("cars"),        # frontend/modules/mod_cars.R
       if (is_admin) admin_ui("adm")
-    )
+    ),
+    app_footer()
   )
 }
 
@@ -289,7 +393,8 @@ driver_ui <- function(user) {
     topbar_ui(user),
     tabsetPanel(id = "main_tabs",
       my_dashboard_ui("me")                 # frontend/modules/mod_my_dashboard.R
-    )
+    ),
+    app_footer()
   )
 }
 
@@ -302,7 +407,7 @@ server <- function(input, output, session) {
   checked_saved <- reactiveVal(FALSE)  # has the page told us its saved login yet?
 
   output$page <- renderUI({
-    if (!checked_saved()) return(div(style = "text-align:center; margin-top:120px; color:#999",
+    if (!checked_saved()) return(div(class = "page-loading", div(class = "brand-logo", LOGO_SVG),
                                      "Loading..."))
     if (is.null(user())) login_ui() else main_ui(user())
   })
@@ -379,20 +484,32 @@ server <- function(input, output, session) {
     if (isTRUE(user()$has_photo) || photo_version() > 0) api_my_photo() else NULL
   })
   output$my_avatar <- renderUI(avatar_tag(my_photo(), user()$full_name))
+  output$my_avatar_mid <- renderUI(avatar_tag(my_photo(), user()$full_name, "mid"))
 
   observeEvent(input$my_photo, {
+    has <- !is.null(my_photo())
     showModal(modalDialog(
-      title = "My picture",
-      div(style = "text-align:center", avatar_tag(my_photo(), user()$full_name, big = TRUE)),
-      fileInput("photo_file", "Choose a picture (JPG or PNG, up to 5 MB)", width = "100%",
+      title = NULL, easyClose = TRUE,
+      div(class = "photo-stage",
+        div(style = "position:relative; display:inline-block",
+          span(class = "ring ring-big", div(id = "photo-preview", style = "display:inline-block",
+                                            avatar_tag(my_photo(), user()$full_name, "big"))),
+          span(class = "cam-badge", icon("camera"))),
+        h4(style = "margin:14px 0 2px 0; font-weight:700", user()$full_name),
+        div(style = "color:#8a8d91", if (has) "Change your picture" else "Add a picture so people recognise you")),
+      fileInput("photo_file", NULL, width = "100%", buttonLabel = tagList(icon("image"), "Choose a picture"),
+                placeholder = "JPG or PNG, up to 5 MB",
                 accept = c("image/jpeg", "image/png", ".jpg", ".jpeg", ".png")),
-      helpText("It is cut to a square around the middle. Everyone who uses this account sees it",
-               "at the top of the page. It is not used for face recognition."),
+      div(class = "photo-hint",
+          "It is cut to a square around the middle and shown at the top of the page.",
+          "It is not used for face recognition."),
       footer = tagList(
-        if (!is.null(my_photo())) actionButton("photo_remove", "Remove picture"),
-        modalButton("Close"),
-        actionButton("photo_save", "Save picture", class = "btn-primary"))
+        if (has) actionButton("photo_remove", "Remove", icon = icon("trash"), style = "color:#e0245e"),
+        span(class = "spacer"),
+        modalButton("Cancel"),
+        actionButton("photo_save", "Save picture", icon = icon("check"), disabled = NA))
     ))
+    session$sendCustomMessage("dms_photo_modal", list())
   })
   observeEvent(input$photo_save, {
     f <- input$photo_file

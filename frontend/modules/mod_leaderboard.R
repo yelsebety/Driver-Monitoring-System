@@ -11,7 +11,7 @@
 
 leaderboard_ui <- function(id) {
   ns <- NS(id)
-  tabPanel("Leaderboard", value = "leaderboard",
+  tabPanel("Leaderboard", value = "leaderboard", icon = icon("trophy"),
     br(),
     fluidRow(
       column(10, uiOutput(ns("rules"))),
