@@ -57,7 +57,7 @@ def check_python_environment():
 import importlib.util, sys
 names = ["cv2", "mediapipe", "ultralytics", "fastapi", "uvicorn", "yaml", "pandas",
          "sqlalchemy", "psycopg", "pydantic_settings", "jwt", "multipart", "pwdlib",
-         "pgvector", "email_validator", "httpx"]
+         "pgvector", "email_validator", "httpx", "websockets"]
 missing = [n for n in names if importlib.util.find_spec(n) is None]
 if missing:
     print("Missing: " + ", ".join(missing), file=sys.stderr)
@@ -398,14 +398,22 @@ def parse_args():
     )
 
     parser.add_argument(
+        "--camera-window",
+        action="store_true",
+        help="Also start the old camera program in its own window (backend/main.py). "
+             "Normally not needed: the camera is in the driver's My dashboard.",
+    )
+
+    parser.add_argument(
         "--no-camera",
         action="store_true",
-        help="Start only FastAPI and the dashboard.",
+        help="(Kept for old commands: the camera program is not started anyway.)",
     )
 
     parser.add_argument(
         "--driver",
-        help="Optional registered driver name for the camera session.",
+        help="Testing with the camera window: start a session at once for this "
+             "registered driver (implies --camera-window).",
     )
 
     parser.add_argument(
@@ -431,13 +439,15 @@ def main():
         check_r_environment(args.rscript)
         finish_database_check(db_check)
 
-        # The three programs start TOGETHER: the camera loads its models while
-        # the API and the dashboard start (it connects to the API by itself).
+        # The API and the dashboard start TOGETHER. The API loads the detection
+        # models in the background; the camera itself opens in the driver's
+        # browser (My dashboard -> Start). The old camera window only on request.
         print_step("Starting system components...")
 
+        camera_window = (args.camera_window or bool(args.driver)) and not args.no_camera
         api = start_api()
         dashboard = start_dashboard()
-        if not args.no_camera:
+        if camera_window:
             start_camera(args.driver)
 
         if api is not None:
@@ -455,10 +465,9 @@ def main():
         print(f"  API:       {API_URL}")
         print(f"  API docs:  {API_URL}/docs")
 
-        if args.no_camera:
-            print("  Camera:    Disabled (--no-camera)")
-        else:
-            print("  Camera:    Waiting - a driver logs in and presses Start")
+        print("  Camera:    in My dashboard - a driver logs in and presses Start")
+        if camera_window:
+            print("             (+ the camera program window: --camera-window)")
 
         print("\nPress Ctrl+C to stop the launched services.")
 

@@ -795,6 +795,47 @@ Each number goes up when a row of that table is saved (counted automatically aft
 
 Why: the R dashboard does one thing at a time for **all** open tabs. Asking the online database every 1–3 seconds kept it busy all the time, so clicks waited minutes. Now every tab asks `/changes` once a second and loads the real data (emergencies, my session, Live Monitor) **only when the matching number changed**, plus a slow safety refresh (5–30 s).
 
+## 11e. The Camera in My Dashboard (WebSocket)
+
+Files: `backend/app/live_camera.py`, `backend/core/frame_processor.py`, `frontend/www/dms_camera.js`
+
+### WebSocket `/ws/camera?token=<driver login token>&car_id=<chosen car>`
+
+The driver presses **Start** in My dashboard; the browser opens the webcam and this WebSocket. Browsers cannot send headers on a WebSocket, so the login token goes in the address. Only an active **driver** login is accepted; one session runs at a time.
+
+| Direction | Message | Meaning |
+|---|---|---|
+| API → browser | `{"type": "loading"}` | The models are loading (first Start only) |
+| API → browser | `{"type": "started", "session_code": "S37", "car": "Car 1 (ABC 123)", "own_settings": {"ear_threshold": 0.16}, "face_check": true}` | The session exists (database + `data/sessions/S37_events.csv`), with the car and the driver's own settings |
+| browser → API | binary: one JPEG picture (640×480) | About 10 per second; the next one only after the answer |
+| API → browser | `{"type": "result", "behavior", "state", "reason", "ear", "head_pose", "confidence", "boxes", "mouth", "play", "verification_status", "seconds_without_face", "emergency_banner", "saved", ...}` | The detection result; `play` = the voice clip to play (`drowsy.wav`, ...) or `beep:<behavior>` |
+| browser → API | `{"type": "stop"}` / `{"type": "calibrate"}` / `{"type": "sos"}` | End / head straight ahead / say "Help has been requested." |
+| API → browser | `{"type": "ended", "reason": "manual_stop" \| "face_missing_timeout" \| "driver_changed", "message"}` | The session ended |
+| API → browser | `{"type": "error", "message"}` | Not a driver, no car / not the driver's car / no car chosen, another session running, or the session could not start |
+
+Rows are saved like the camera program saves them: one per second or at each change, to the CSV and to the database every 3 seconds; trailing "no face" rows are dropped when the session ends after 15 s without a face. The face check, the 25-second "driver not responding" alarm and the end reasons are the same. **End session** (`POST /me/session/stop`) also ends a running browser session. Closing the page ends it as `camera_failure`.
+
+While it runs, the camera counts as online for `/live/state`, `/camera/status`, `/me/session` and `/changes`. The API loads the models in the background when it starts (`DMS_PRELOAD_MODELS=0` turns that off; the tests do).
+
+## 11f. Cars, Each Driver's Settings, Pictures, Staying Logged In
+
+Files: `backend/app/routers/cars.py`, `backend/app/driver_settings.py`, `backend/app/routers/photos.py`, `frontend/modules/mod_cars.R`
+
+| Method | Path | Who | What |
+|---|---|---|---|
+| GET | `/cars?include_inactive=true` | admin, observer | Every car with `label`, its `drivers` and `session_count` |
+| POST | `/cars` | admin | `{"name", "plate_number", "model"}`; the plate is stored in capitals, and must be unique (409) |
+| PUT | `/cars/{car_id}` | admin | Change `name`, `plate_number`, `model`, `is_active` |
+| PUT | `/cars/{car_id}/drivers` | admin | `{"driver_ids": [...]}`: the full list of drivers who may drive it |
+| DELETE | `/cars/{car_id}` | admin | Only a car with no sessions (409 otherwise: deactivate it) |
+| GET | `/me/cars` | driver | The active cars I may drive |
+| GET | `/drivers/{id}/settings` | admin, observer | `defaults` (config.yaml), `custom` (own values), `effective`, `limits` |
+| PUT | `/drivers/{id}/settings` | admin | `ear_threshold` 0.10–0.40, `drowsy_seconds` 0.5–10, `yaw_threshold` 10–60, `pitch_down_threshold` 5–45, `away_seconds` 0.5–10, `object_use_seconds` 0.5–10. Not sent = config.yaml; `{}` = config.yaml for everything |
+| GET / PUT / DELETE | `/me/photo` | any login | My picture (JPEG). Upload: a JPG/PNG file field `file`, up to 5 MB; it is cut to a 256×256 square |
+| POST | `/auth/refresh` | any login | A new token (the dashboard asks every 10 minutes while it is open) |
+
+`GET /me/session` also returns `cars` (the cars the driver may choose) and `last_car_id` while idle. Sessions (`SessionRead`, `GET /sessions`, `/live/state`, statistics) carry `car_id` and `car_label`.
+
 ## 12. General and Health Endpoints
 
 Router: `backend/app/main.py`

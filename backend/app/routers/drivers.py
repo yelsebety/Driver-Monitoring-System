@@ -6,6 +6,8 @@
     GET    /drivers/{driver_id}   one driver (authenticated users)
     PUT    /drivers/{driver_id}   edit a driver (Admin only)
     DELETE /drivers/{driver_id}  deactivate a driver (Admin only)
+    GET    /drivers/{driver_id}/settings   the driver's detection settings (Admin, Observer)
+    PUT    /drivers/{driver_id}/settings   give the driver their own values (Admin only)
 
 Camera service:
     GET    /drivers/camera/lookup  look up active drivers (Camera API key)
@@ -24,7 +26,15 @@ from sqlalchemy.orm import Session
 
 from backend.app.database import get_db
 from backend.app.models import Driver, FaceEmbedding, MonitoringSession
-from backend.app.schemas import DriverCreate, DriverRead, DriverUpdate
+from backend.app import driver_settings
+from backend.app.schemas import (
+    DriverCreate,
+    DriverRead,
+    DriverSettingsRead,
+    DriverSettingsUpdate,
+    DriverUpdate,
+    SettingLimit,
+)
 from backend.app.routers.auth import (
     require_admin,
     require_authenticated_user,
@@ -292,6 +302,52 @@ def deactivate_driver(
         db.refresh(driver)
 
     return driver
+
+
+# -------------------------------------------------
+# THE DRIVER'S OWN DETECTION SETTINGS (backend/app/driver_settings.py)
+# -------------------------------------------------
+
+def _settings_read(driver: Driver) -> DriverSettingsRead:
+    custom = driver_settings.clean(driver.detection_settings)
+    return DriverSettingsRead(
+        driver_id=driver.driver_id,
+        defaults=driver_settings.defaults(),
+        custom=custom,
+        effective=driver_settings.effective(custom),
+        limits={k: SettingLimit(min=low, max=high, help=text)
+                for k, (_path, low, high, text) in driver_settings.SETTINGS.items()},
+    )
+
+
+@router.get("/{driver_id}/settings", response_model=DriverSettingsRead)
+def get_driver_settings(
+    driver_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    current_user=Depends(require_authenticated_user),
+):
+    """config.yaml's values, the driver's own values, and what the camera uses."""
+    return _settings_read(_get_driver_or_404(db, driver_id))
+
+
+@router.put("/{driver_id}/settings", response_model=DriverSettingsRead)
+def update_driver_settings(
+    driver_id: uuid.UUID,
+    body: DriverSettingsUpdate,
+    db: Session = Depends(get_db),
+    current_user=Depends(require_admin),
+):
+    """The driver's own values (the full list: a value not sent = config.yaml's).
+    A value equal to config.yaml's is not stored, so the driver keeps following
+    config.yaml for it. Used from the next session on."""
+    driver = _get_driver_or_404(db, driver_id)
+    defaults = driver_settings.defaults()
+    custom = {k: v for k, v in body.model_dump(exclude_none=True).items()
+              if abs(v - defaults[k]) > 1e-9}
+    driver.detection_settings = custom or None
+    db.commit()
+    db.refresh(driver)
+    return _settings_read(driver)
 
 
 # -------------------------------------------------

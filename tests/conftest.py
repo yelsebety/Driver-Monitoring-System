@@ -22,6 +22,7 @@ os.environ["DATABASE_URL"] = os.environ.get(
 )
 os.environ["JWT_SECRET_KEY"] = "test-jwt-secret-key-for-pytest-only-0123456789"
 os.environ["CAMERA_API_KEY"] = "test-camera-key-for-pytest-only-0123456789"
+os.environ["DMS_PRELOAD_MODELS"] = "0"     # never load the camera models in the tests
 
 # winsound exists only on Windows: give other systems a silent stand-in
 if sys.platform != "win32" and "winsound" not in sys.modules:

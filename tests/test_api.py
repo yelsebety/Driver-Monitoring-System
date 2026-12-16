@@ -365,8 +365,23 @@ def cam(client):
     camera_control.reset_camera_state()
 
 
+def new_car(client, admin, driver_ids=(), name=None):
+    plate = f"T {uuid.uuid4().hex[:6]}"
+    r = client.post("/cars", headers=admin, json={"name": name or f"Car {plate}",
+                                                  "plate_number": plate, "model": "Test model"})
+    assert r.status_code == 201, r.text
+    car = r.json()
+    if driver_ids:
+        r = client.put(f"/cars/{car['car_id']}/drivers", headers=admin,
+                       json={"driver_ids": list(driver_ids)})
+        assert r.status_code == 200, r.text
+        car = r.json()
+    return car
+
+
 @pytest.fixture(scope="module")
 def drivers_with_logins(client, admin):
+    """Two drivers with a login and ONE car each (picked for them at Start)."""
     out = {}
     for key in ("d1", "d2"):
         d = new_driver(client, admin, f"Start Test {key}")
@@ -376,6 +391,7 @@ def drivers_with_logins(client, admin):
         assert r.status_code == 201, r.text
         out[key] = d
         out[key + "_login"] = login(client, email, "driver-pass-1")
+        out[key + "_car"] = new_car(client, admin, [d["driver_id"]], name=f"Car of {key}")
     return out
 
 
@@ -688,3 +704,377 @@ def test_a_deactivated_driver_login_is_refused(client, admin):
     assert client.get("/auth/me", headers=me).status_code == 200
     client.delete(f"/drivers/{d['driver_id']}", headers=admin)      # deactivates the profile
     assert client.get("/auth/me", headers=me).status_code == 401
+
+
+# ---------------------------------------------------------------- the camera in My dashboard
+
+class _FakeProcessor:
+    """Stands in for backend/core/frame_processor.py: 'Normal' frames, then what
+    the test asks for (a verification, the end of the session)."""
+    script = {}
+
+    last_cfg = None
+
+    def __init__(self, models, driver_id, driver_name, embeddings=None, cfg=None):
+        _FakeProcessor.last_cfg = cfg         # the driver's own settings, written into config.yaml
+        self.n = 0
+        self.verifier = object()            # "the face is being checked"
+        self.not_responding = type("W", (), {"seconds": 25})()
+
+    def process(self, frame):
+        self.n += 1
+        out = {"end": None, "verification": None, "emergency": False, "state": "Normal",
+               "behavior": "Normal", "reason": "Attentive", "ear": 0.3, "head_pose": "Forward",
+               "confidence": 1.0, "face_found": True, "seconds_without_face": None, "boxes": [],
+               "mouth": None, "play": None, "emergency_banner": False,
+               "verification_status": "pending", "frame_size": [64, 48]}
+        out.update(self.script.get(self.n, {}))
+        out["row"] = dict(behavior=out["behavior"], ear=out["ear"], head_pose=out["head_pose"],
+                          confidence=out["confidence"], alert=out["behavior"] != "Normal")
+        return out
+
+    def calibrate(self):
+        pass
+
+
+@pytest.fixture
+def live(monkeypatch, tmp_path, client):
+    """The camera WebSocket with stand-in models; CSV backups go to a temporary folder."""
+    import cv2
+    import numpy as np
+    from backend.app import live_camera
+    from backend.core import frame_processor
+    from backend.storage import csv_logger
+
+    camera_control.reset_camera_state()
+    from backend.core.camera import load_config
+    monkeypatch.setattr(live_camera, "get_models",
+                        lambda: type("M", (), {"face_recognizer": None, "cfg": load_config()})())
+    monkeypatch.setattr(frame_processor, "FrameProcessor", _FakeProcessor)
+    monkeypatch.setattr(csv_logger, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(live_camera, "SAVE_EVERY_SECONDS", 0.2)
+    _FakeProcessor.script = {}
+    ok, jpeg = cv2.imencode(".jpg", np.zeros((48, 64, 3), dtype=np.uint8))
+    return jpeg.tobytes()
+
+
+def _token(headers):
+    return headers["Authorization"].split()[1]
+
+
+def _connect(client, headers, car_id=None):
+    url = f"/ws/camera?token={_token(headers)}"
+    if car_id:
+        url += f"&car_id={car_id}"
+    return client.websocket_connect(url)
+
+
+def _until(ws, kind):
+    while True:
+        msg = ws.receive_json()
+        if msg["type"] == kind:
+            return msg
+
+
+def test_dashboard_camera_records_a_session(client, admin, drivers_with_logins, live):
+    import time
+    me, d1 = drivers_with_logins["d1_login"], drivers_with_logins["d1"]
+    _FakeProcessor.script = {3: {"behavior": "Drowsy", "state": "Drowsy", "play": "drowsy.wav"},
+                             4: {"verification": {"status": "verified", "observed_driver_id": None,
+                                                  "score": 0.8}}}
+    with _connect(client, me) as ws:
+        started = _until(ws, "started")
+        code = started["session_code"]
+        state = client.get("/me/session", headers=me).json()
+        assert state["state"] == "running" and state["session"]["session_code"] == code
+        live_state = client.get("/live/state", headers=admin).json()
+        assert live_state["camera_online"] is True and live_state["session_code"] == code
+        results = []
+        for _ in range(6):
+            ws.send_bytes(live)
+            results.append(_until(ws, "result"))
+            time.sleep(0.05)
+        assert results[2]["behavior"] == "Drowsy" and results[2]["play"] == "drowsy.wav"
+        ws.send_json({"type": "stop"})
+        ended = _until(ws, "ended")
+    assert ended["reason"] == "manual_stop"
+    s = client.get(f"/sessions/{started_session_id(client, admin, code)}", headers=admin).json()
+    assert s["status"] == "completed" and s["termination_reason"] == "manual_stop"
+    assert s["verification_status"] == "verified" and s["driver_id"] == d1["driver_id"]
+    events = client.get(f"/sessions/{s['session_id']}/events", headers=admin).json()
+    assert [e["behavior"] for e in events].count("Drowsy") == 1 and len(events) >= 2
+    assert client.get("/me/session", headers=me).json()["state"] == "idle"
+
+
+def started_session_id(client, admin, code):
+    rows = client.get("/sessions", headers=admin, params={"limit": 50}).json()
+    rows = rows["items"] if isinstance(rows, dict) else rows
+    return next(r["session_id"] for r in rows if r["session_code"] == code)
+
+
+def test_dashboard_camera_end_button_and_auto_end(client, admin, drivers_with_logins, live):
+    me = drivers_with_logins["d2_login"]
+    # End button (REST) while the camera sends frames
+    with _connect(client, me) as ws:
+        code = _until(ws, "started")["session_code"]
+        ws.send_bytes(live)
+        _until(ws, "result")
+        assert client.post("/me/session/stop", headers=me).status_code == 202
+        ws.send_bytes(live)
+        assert _until(ws, "ended")["reason"] == "manual_stop"
+    # nobody in the seat for 15 s (the processor says so)
+    _FakeProcessor.script = {2: {"end": "face_missing_timeout"}}
+    with _connect(client, me) as ws:
+        code2 = _until(ws, "started")["session_code"]
+        ws.send_bytes(live)
+        _until(ws, "result")
+        ws.send_bytes(live)
+        assert _until(ws, "ended")["reason"] == "face_missing_timeout"
+    assert code2 != code
+    s = client.get(f"/sessions/{started_session_id(client, admin, code2)}", headers=admin).json()
+    assert s["termination_reason"] == "face_missing_timeout" and s["status"] == "completed"
+
+
+def test_dashboard_camera_closed_page_and_rules(client, admin, drivers_with_logins, live):
+    me, other = drivers_with_logins["d1_login"], drivers_with_logins["d2_login"]
+    # staff and bad tokens cannot open the camera
+    with _connect(client, admin) as ws:
+        assert ws.receive_json()["type"] == "error"
+    with client.websocket_connect("/ws/camera?token=nonsense") as ws:
+        assert ws.receive_json()["type"] == "error"
+    # one session at a time; closing the page ends it as a camera failure
+    with _connect(client, me) as ws:
+        code = _until(ws, "started")["session_code"]
+        with _connect(client, other) as ws2:
+            assert "Another driver" in ws2.receive_json()["message"]
+        ws.send_bytes(live)
+        _until(ws, "result")
+    import time
+    for _ in range(50):
+        s = client.get(f"/sessions/{started_session_id(client, admin, code)}", headers=admin).json()
+        if s["status"] != "running":
+            break
+        time.sleep(0.1)
+    assert s["status"] == "interrupted" and s["termination_reason"] == "camera_failure"
+    assert client.get("/live/state", headers=admin).json()["camera_online"] is False
+
+
+def test_dashboard_camera_not_responding_calls_for_help(client, admin, live):
+    d = new_driver(client, admin, "Sleepy Driver")         # no earlier call of this driver
+    email = f"sleepy.{uuid.uuid4().hex[:6]}@start.example"
+    client.post("/users", headers=admin, json={"email": email, "password": "driver-pass-1",
+                                               "role": "driver", "driver_id": d["driver_id"]})
+    me = login(client, email, "driver-pass-1")
+    new_car(client, admin, [d["driver_id"]])
+    _FakeProcessor.script = {2: {"emergency": True, "play": "not_responding.wav",
+                                 "emergency_banner": True}}
+    with _connect(client, me) as ws:
+        code = _until(ws, "started")["session_code"]
+        ws.send_bytes(live)
+        _until(ws, "result")
+        ws.send_bytes(live)
+        assert _until(ws, "result")["play"] == "not_responding.wav"
+        ws.send_json({"type": "stop"})
+        _until(ws, "ended")
+    calls = client.get("/emergencies", headers=admin, params={"status": "all"}).json()
+    assert any(c["kind"] == "not_responding" and c["session_code"] == code and c["source"] == "automatic"
+               for c in calls)
+
+
+def test_an_abandoned_session_ends_at_its_last_event(client, cam, admin, drivers_with_logins):
+    """S47: the camera closed without ending the session; days later End closed it.
+    It must end at its last event, not 'now' (it showed 47 hours)."""
+    me = drivers_with_logins["d2_login"]
+    cam.poll()
+    client.post("/me/session/start", headers=me)
+    s = cam.start(cam.poll())
+    started = datetime.fromisoformat(s["started_at"])
+    client.post(f"/sessions/{s['session_id']}/events", headers=CAMERA, json={"events": [
+        {"timestamp": (started + timedelta(seconds=i)).isoformat(), "behavior": "Normal"}
+        for i in range(0, 300, 5)]})                           # 5 minutes of driving
+    camera_control.reset_camera_state()                        # camera gone
+    client.post("/me/session/stop", headers=me)
+    closed = client.get(f"/sessions/{s['session_id']}", headers=admin).json()
+    assert closed["status"] == "interrupted" and closed["duration_seconds"] == 295
+
+
+# ---------------------------------------------------------------- cars
+
+def test_cars_are_managed_by_the_admin(client, admin, observer):
+    d1, d2 = new_driver(client, admin, "Car Driver A"), new_driver(client, admin, "Car Driver B")
+    r = client.post("/cars", headers=admin, json={"name": " Blue  van ", "plate_number": " xyz  987 ",
+                                                  "model": "Toyota Hiace"})
+    assert r.status_code == 201, r.text
+    car = r.json()
+    assert (car["name"], car["plate_number"], car["label"]) == ("Blue van", "XYZ 987", "Blue van (XYZ 987)")
+    # the same plate, written differently, is refused
+    assert client.post("/cars", headers=admin, json={"name": "Copy", "plate_number": "xyz 987"}).status_code == 409
+    # only the admin changes cars; the observer can look
+    assert client.post("/cars", headers=observer, json={"name": "X", "plate_number": "OBS 1"}).status_code == 403
+    assert client.get("/cars", headers=observer).status_code == 200
+    # assign two drivers, then only one
+    r = client.put(f"/cars/{car['car_id']}/drivers", headers=admin,
+                   json={"driver_ids": [d1["driver_id"], d2["driver_id"]]})
+    assert sorted(x["full_name"] for x in r.json()["drivers"]) == ["Car Driver A", "Car Driver B"]
+    r = client.put(f"/cars/{car['car_id']}/drivers", headers=admin, json={"driver_ids": [d2["driver_id"]]})
+    assert [x["full_name"] for x in r.json()["drivers"]] == ["Car Driver B"]
+    assert client.put(f"/cars/{car['car_id']}/drivers", headers=admin,
+                      json={"driver_ids": [str(uuid.uuid4())]}).status_code == 404
+    # edit and deactivate
+    r = client.put(f"/cars/{car['car_id']}", headers=admin, json={"name": "Van 1", "is_active": False})
+    assert (r.json()["name"], r.json()["is_active"]) == ("Van 1", False)
+    listed = client.get("/cars", headers=admin, params={"include_inactive": "false"}).json()
+    assert car["car_id"] not in [c["car_id"] for c in listed]
+    # a car without sessions can be deleted
+    assert client.delete(f"/cars/{car['car_id']}", headers=admin).status_code == 204
+    assert client.put(f"/cars/{car['car_id']}", headers=admin, json={"name": "x"}).status_code == 404
+
+
+def test_the_driver_chooses_one_of_their_cars(client, admin, live):
+    d = new_driver(client, admin, "Two Cars Driver")
+    email = f"twocars.{uuid.uuid4().hex[:6]}@start.example"
+    client.post("/users", headers=admin, json={"email": email, "password": "driver-pass-1",
+                                               "role": "driver", "driver_id": d["driver_id"]})
+    me = login(client, email, "driver-pass-1")
+
+    # no car yet: Start is refused with a clear message
+    state = client.get("/me/session", headers=me).json()
+    assert state["cars"] == [] and "no car" in state["message"]
+    with _connect(client, me) as ws:
+        msg = ws.receive_json()
+        assert msg["type"] == "error" and "no car" in msg["message"]
+
+    car_a = new_car(client, admin, [d["driver_id"]], name="A car")
+    car_b = new_car(client, admin, [d["driver_id"]], name="B car")
+    stranger_car = new_car(client, admin, [], name="C car")
+    assert [c["name"] for c in client.get("/me/cars", headers=me).json()] == ["A car", "B car"]
+    state = client.get("/me/session", headers=me).json()
+    assert [c["name"] for c in state["cars"]] == ["A car", "B car"] and state["last_car_id"] is None
+
+    # two cars: the driver must choose, and only one of THEIR cars
+    with _connect(client, me) as ws:
+        assert "Choose the car" in ws.receive_json()["message"]
+    with _connect(client, me, stranger_car["car_id"]) as ws:
+        assert "not assigned" in ws.receive_json()["message"]
+
+    with _connect(client, me, car_b["car_id"]) as ws:
+        started = _until(ws, "started")
+        assert started["car"] == car_b["label"]
+        live_state = client.get("/live/state", headers=admin).json()
+        assert live_state["car_label"] == car_b["label"]
+        ws.send_bytes(live)
+        _until(ws, "result")
+        ws.send_json({"type": "stop"})
+        _until(ws, "ended")
+
+    sessions = client.get("/sessions", headers=admin, params={"driver_id": d["driver_id"]}).json()
+    assert [s["car_label"] for s in sessions] == [car_b["label"]]
+    stats = client.get(f"/drivers/{d['driver_id']}/statistics", headers=admin).json()
+    assert stats["sessions"][0]["car_label"] == car_b["label"]
+    mine = client.get("/me/statistics", headers=me).json()
+    assert mine["sessions"][0]["car_id"] == car_b["car_id"]
+    # next time, the last car is chosen first; a car with sessions cannot be deleted
+    assert client.get("/me/session", headers=me).json()["last_car_id"] == car_b["car_id"]
+    r = client.delete(f"/cars/{car_b['car_id']}", headers=admin)
+    assert r.status_code == 409 and "Deactivate" in r.json()["detail"]
+    # a deactivated car is no longer offered
+    client.put(f"/cars/{car_a['car_id']}", headers=admin, json={"is_active": False})
+    assert [c["name"] for c in client.get("/me/cars", headers=me).json()] == ["B car"]
+    with _connect(client, me, car_a["car_id"]) as ws:
+        assert "not assigned" in ws.receive_json()["message"]
+    assert client.get("/me/cars", headers=admin).status_code == 403
+
+
+# ---------------------------------------------------------------- each driver's settings
+
+def test_each_driver_can_have_their_own_settings(client, admin, observer, drivers_with_logins, live):
+    d1, me = drivers_with_logins["d1"], drivers_with_logins["d1_login"]
+    url = f"/drivers/{d1['driver_id']}/settings"
+    s = client.get(url, headers=observer).json()
+    assert s["custom"] == {} and s["effective"] == s["defaults"]
+    assert s["defaults"]["ear_threshold"] == 0.21 and s["limits"]["ear_threshold"]["min"] == 0.10
+
+    # narrow eyes: a lower eye threshold; a value equal to config.yaml is not stored
+    r = client.put(url, headers=admin, json={"ear_threshold": 0.16, "drowsy_seconds": 1.5})
+    assert r.status_code == 200, r.text
+    assert r.json()["custom"] == {"ear_threshold": 0.16}
+    assert r.json()["effective"]["ear_threshold"] == 0.16
+    assert r.json()["effective"]["yaw_threshold"] == s["defaults"]["yaw_threshold"]
+
+    # wrong values and other roles are refused
+    assert client.put(url, headers=admin, json={"ear_threshold": 0.9}).status_code == 422
+    assert client.put(url, headers=admin, json={"made_up": 1}).status_code == 422
+    assert client.put(url, headers=observer, json={"ear_threshold": 0.18}).status_code == 403
+    assert client.get(url, headers=me).status_code == 403
+
+    # the camera uses them from the next session on
+    with _connect(client, me) as ws:
+        started = _until(ws, "started")
+        assert started["own_settings"] == {"ear_threshold": 0.16}
+        ws.send_json({"type": "stop"})
+        _until(ws, "ended")
+    cfg = _FakeProcessor.last_cfg
+    assert cfg["ear"]["threshold"] == 0.16 and cfg["behavior_classifier"]["ear_threshold"] == 0.16
+
+    # back to config.yaml
+    assert client.put(url, headers=admin, json={}).json()["custom"] == {}
+    with _connect(client, me) as ws:
+        assert _until(ws, "started")["own_settings"] == {}
+        ws.send_json({"type": "stop"})
+        _until(ws, "ended")
+    assert _FakeProcessor.last_cfg is None
+
+
+def test_frame_processor_follows_the_driver_settings():
+    from backend.app import driver_settings
+    from backend.core.camera import load_config
+    from backend.core.frame_processor import FrameProcessor
+
+    cfg = driver_settings.apply_to_config(load_config(), {"ear_threshold": 0.15, "yaw_threshold": 40})
+    models = type("M", (), {"cfg": load_config(), "face_recognizer": None})()
+    p = FrameProcessor(models, "d", "Driver", cfg=cfg)
+    assert p.ear_tracker.threshold == 0.15 and p.pose.yaw_threshold == 40
+    assert FrameProcessor(models, "d", "Driver").ear_tracker.threshold == 0.21
+
+
+# ---------------------------------------------------------------- account pictures, staying logged in
+
+def test_every_account_can_have_a_picture(client, observer, drivers_with_logins):
+    import cv2
+    import numpy as np
+
+    for headers in (observer, drivers_with_logins["d2_login"]):
+        assert client.get("/auth/me", headers=headers).json()["has_photo"] is False
+        assert client.get("/me/photo", headers=headers).status_code == 404
+        image = np.zeros((300, 500, 3), dtype=np.uint8)
+        image[:, 200:300] = (0, 0, 255)
+        ok, png = cv2.imencode(".png", image)
+        r = client.put("/me/photo", headers=headers, files={"file": ("me.png", png.tobytes(), "image/png")})
+        assert r.status_code == 204, r.text
+        assert client.get("/auth/me", headers=headers).json()["has_photo"] is True
+        r = client.get("/me/photo", headers=headers)
+        assert r.headers["content-type"] == "image/jpeg"
+        small = cv2.imdecode(np.frombuffer(r.content, np.uint8), cv2.IMREAD_COLOR)
+        assert small.shape == (256, 256, 3)
+        assert small[128, 128, 2] > 200                  # cut around the middle (the red band)
+        r = client.put("/me/photo", headers=headers, files={"file": ("x.png", b"not a picture", "image/png")})
+        assert r.status_code == 422
+        assert client.delete("/me/photo", headers=headers).status_code == 204
+        assert client.get("/auth/me", headers=headers).json()["has_photo"] is False
+    assert client.get("/me/photo").status_code in (401, 403)
+
+
+def test_an_open_dashboard_gets_a_new_token(client, admin):
+    email = f"refresh.{uuid.uuid4().hex[:6]}@test.example"
+    r = client.post("/users", headers=admin, json={"email": email, "password": "observer-pass",
+                                                   "full_name": "Refresh", "role": "observer"})
+    user = r.json()
+    me = login(client, email, "observer-pass")
+    r = client.post("/auth/refresh", headers=me)
+    assert r.status_code == 200
+    fresh = {"Authorization": "Bearer " + r.json()["access_token"]}
+    assert client.get("/auth/me", headers=fresh).json()["email"] == email
+    # a deactivated account gets no new token
+    client.patch(f"/users/{user['user_id']}", headers=admin, json={"is_active": False})
+    assert client.post("/auth/refresh", headers=fresh).status_code == 401
+    assert client.post("/auth/refresh").status_code in (401, 403)

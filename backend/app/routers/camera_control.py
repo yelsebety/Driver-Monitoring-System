@@ -1,6 +1,15 @@
-"""Start / End buttons for drivers, and the camera program that follows them.
+"""Start / End buttons for drivers, and the camera that follows them.
 
-The dashboard cannot open the camera itself (it runs in a browser). So:
+TWO CAMERAS can record a session:
+
+1. THE CAMERA IN MY DASHBOARD (normal use, backend/app/live_camera.py): the
+   driver presses Start, the browser opens the webcam and sends the frames to
+   the API over a WebSocket (/ws/camera). While it runs it marks the camera
+   "online" here (browser_live = True), so the Live Monitor, the End button and
+   GET /changes work the same way.
+
+2. THE CAMERA PROGRAM (python -m backend.main, its own window; kept for
+   testing): it cannot be reached by the browser, so:
 
   driver presses Start  ->  POST /me/session/start   (a "start" request is waiting)
   camera program asks   ->  GET  /camera/command     (about once a second, with the
@@ -21,14 +30,13 @@ itself again within a second.
 import threading
 import time
 import uuid
-from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from backend.app.database import get_db
-from backend.app.models import Driver, MonitoringSession, User
+from backend.app.models import BehaviorEvent, Driver, MonitoringSession, User
 from backend.app.routers.auth import (
     require_admin,
     require_authenticated_user,
@@ -38,6 +46,7 @@ from backend.app.routers.auth import (
 from backend.app.schemas import (
     CameraCommand,
     CameraStatus,
+    MyCar,
     MySessionState,
     ReviewDecision,
     ReviewItem,
@@ -57,6 +66,7 @@ class _CameraState:
         self.last_seen: float | None = None
         self.active_session_id: uuid.UUID | None = None
         self.pending: dict | None = None     # {"action", "driver_id", ..., "at"}
+        self.browser_live = False            # the camera in My dashboard is recording
 
     def online(self) -> bool:
         return self.last_seen is not None and time.monotonic() - self.last_seen < CAMERA_OFFLINE_AFTER
@@ -89,6 +99,8 @@ def camera_command(
     """The camera program asks about once a second what to do. Each call also says
     'the camera is online' and which session it is recording."""
     with camera.lock:
+        if camera.browser_live:              # the camera in My dashboard is recording
+            return CameraCommand()
         camera.last_seen = time.monotonic()
         camera.active_session_id = active_session_id
         pending = camera.pending_now()
@@ -155,6 +167,23 @@ def _my_running_session(db: Session, user: User) -> MonitoringSession | None:
     )
 
 
+def _with_cars(db: Session, user: User, state: MySessionState) -> MySessionState:
+    """An idle driver also gets the cars they may choose at Start, and the car of
+    their last session (chosen first in the list)."""
+    from backend.app.routers.cars import my_cars
+    state.cars = [MyCar.model_validate(c) for c in my_cars(db, user.driver_id)]
+    state.last_car_id = db.scalar(
+        select(MonitoringSession.car_id)
+        .where(MonitoringSession.driver_id == user.driver_id,
+               MonitoringSession.car_id.is_not(None))
+        .order_by(MonitoringSession.started_at.desc())
+        .limit(1)
+    )
+    if not state.cars and not state.camera_busy:
+        state.message = "You have no car yet. Ask the admin to assign you a car, then press Start."
+    return state
+
+
 def _state(db: Session, user: User) -> MySessionState:
     online = camera.online()
     pending = camera.pending_now()
@@ -171,8 +200,10 @@ def _state(db: Session, user: User) -> MySessionState:
         return MySessionState(camera_online=online, camera_busy=False, state="starting",
                               message="Starting... the camera will begin in a moment.")
     if not online:
+        # the camera in My dashboard: the browser opens the webcam when Start is pressed
         return MySessionState(camera_online=False, camera_busy=False, state="idle",
-                              message="The camera is not connected. Ask the admin to start the system.")
+                              message="Ready. Press Start when you are in the driver's seat: "
+                                      "your browser will ask to use the camera.")
     if active is not None or pending is not None:
         return MySessionState(camera_online=True, camera_busy=True, state="idle",
                               message="The camera is busy with another driver's session.")
@@ -182,9 +213,12 @@ def _state(db: Session, user: User) -> MySessionState:
 
 @router.get("/me/session", response_model=MySessionState)
 def my_session(db: Session = Depends(get_db), current_user: User = Depends(require_driver)):
-    """Is my session running? Can I press Start?"""
+    """Is my session running? Can I press Start? (and with which cars)"""
     with camera.lock:
-        return _state(db, current_user)
+        state = _state(db, current_user)
+    if state.state == "idle":
+        state = _with_cars(db, current_user, state)
+    return state
 
 
 @router.post("/me/session/start", response_model=MySessionState, status_code=202)
@@ -220,15 +254,25 @@ def stop_my_session(db: Session = Depends(get_db), current_user: User = Depends(
 
         mine = _my_running_session(db, current_user)
         if mine is not None:                         # the camera stopped without closing it
-            now = datetime.now(timezone.utc)
-            mine.status = "interrupted"
-            mine.ended_at = max(now, mine.started_at)
-            mine.duration_seconds = int((mine.ended_at - mine.started_at).total_seconds())
-            mine.termination_reason = "system_interruption"
-            if mine.verification_status == "pending":
-                mine.verification_status = "not_verified"
+            close_abandoned_session(db, mine)
             db.commit()
         return _state(db, current_user)
+
+
+def close_abandoned_session(db: Session, s: MonitoringSession) -> None:
+    """Closes a session the camera never closed (it crashed or was closed).
+
+    The session really ended when its LAST EVENT was recorded, not now: closing it
+    with the current time made a 5-minute session last 47 hours (S47), and the
+    driver's total driving time went wrong with it."""
+    last = db.scalar(select(func.max(BehaviorEvent.timestamp))
+                     .where(BehaviorEvent.session_id == s.session_id))
+    s.status = "interrupted"
+    s.ended_at = max(last or s.started_at, s.started_at)
+    s.duration_seconds = int((s.ended_at - s.started_at).total_seconds())
+    s.termination_reason = "system_interruption"
+    if s.verification_status == "pending":
+        s.verification_status = "not_verified"
 
 
 # ---------------------------------------------------------------------------

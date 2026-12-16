@@ -12,13 +12,14 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
     Sequence,
     String,
     Text,
     func,
 )
-from sqlalchemy.dialects.postgresql import UUID
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.orm import Mapped, deferred, mapped_column, relationship
 from pgvector.sqlalchemy import Vector
 
 from backend.app.database import Base
@@ -47,6 +48,11 @@ class Driver(Base):
     face_consent_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+
+    # This driver's own detection settings (e.g. a lower eye threshold for
+    # naturally narrow eyes). Only the values the admin changed are stored;
+    # None / a missing key = the value from config.yaml. See driver_settings.py.
+    detection_settings: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
@@ -193,6 +199,12 @@ class MonitoringSession(Base):
         ForeignKey("drivers.driver_id", ondelete="SET NULL"),
     )
 
+    # The car the driver chose at Start (None: older sessions, the camera program)
+    car_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("cars.car_id", ondelete="SET NULL"),
+    )
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -200,6 +212,13 @@ class MonitoringSession(Base):
     driver: Mapped["Driver | None"] = relationship(
         back_populates="sessions", foreign_keys=[driver_id]
     )
+
+    # loaded in the same query as the session (one LEFT JOIN, no extra request)
+    car: Mapped["Car | None"] = relationship(lazy="joined")
+
+    @property
+    def car_label(self) -> str | None:
+        return self.car.label if self.car is not None else None
 
     events: Mapped[list["BehaviorEvent"]] = relationship(
         back_populates="session",
@@ -239,6 +258,7 @@ class MonitoringSession(Base):
             name="valid_recognition_score",
         ),
         Index("idx_sessions_driver_started", "driver_id", "started_at"),
+        Index("idx_sessions_car", "car_id"),
     )
 
 
@@ -340,6 +360,11 @@ class User(Base):
         Boolean, nullable=False, server_default="true"
     )
 
+    # The account's picture (a small square JPEG, about 10 KB), shown at the top
+    # of the dashboard. deferred: only loaded when the picture itself is asked for.
+    photo: Mapped[bytes | None] = deferred(mapped_column(LargeBinary, nullable=True))
+    photo_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -350,6 +375,10 @@ class User(Base):
         server_default=func.now(),
         onupdate=func.now(),
     )
+
+    @property
+    def has_photo(self) -> bool:
+        return self.photo_updated_at is not None
 
     __table_args__ = (
         CheckConstraint(
@@ -432,4 +461,65 @@ class Emergency(Base):
             name="valid_emergency_status",
         ),
         Index("idx_emergencies_status_created", "status", "created_at"),
+    )
+
+
+
+# ---------------------------------------------------------
+# 7. CARS and which drivers may drive them
+# ---------------------------------------------------------
+class Car(Base):
+    """A car of the fleet. The admin assigns drivers to it; a driver picks one of
+    their cars before pressing Start, and the session remembers the car."""
+
+    __tablename__ = "cars"
+
+    car_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        server_default=func.gen_random_uuid(),
+    )
+
+    name: Mapped[str] = mapped_column(String(100), nullable=False)        # "Car 1", "Blue van"
+    plate_number: Mapped[str] = mapped_column(String(20), unique=True, nullable=False)
+    model: Mapped[str | None] = mapped_column(String(100))                 # "Toyota Corolla 2022"
+
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="true")
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    assignments: Mapped[list["CarAssignment"]] = relationship(
+        back_populates="car", cascade="all, delete-orphan"
+    )
+
+    @property
+    def label(self) -> str:
+        """How the car is shown everywhere: "Car 1 (ABC 123)"."""
+        return f"{self.name} ({self.plate_number})"
+
+    def __repr__(self):
+        return f"<Car {self.label}>"
+
+
+class CarAssignment(Base):
+    """Driver X may drive car Y. A driver can have several cars, a car several drivers."""
+
+    __tablename__ = "car_assignments"
+
+    car_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("cars.car_id", ondelete="CASCADE"), primary_key=True
+    )
+    driver_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("drivers.driver_id", ondelete="CASCADE"), primary_key=True
+    )
+    assigned_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    car: Mapped["Car"] = relationship(back_populates="assignments")
+
+    __table_args__ = (
+        Index("idx_car_assignments_driver", "driver_id"),
     )

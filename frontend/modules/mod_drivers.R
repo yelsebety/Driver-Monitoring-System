@@ -311,6 +311,7 @@ dashboard_body_server <- function(input, output, session, stats, api_up, load_ev
     shown <- data.frame(
       Session = ss$session_code,
       Start = format(ss$started_at, "%Y-%m-%d %H:%M"),
+      Car = ifelse(is.na(ss$car), "-", ss$car),
       Duration = ifelse(is.na(ss$duration_seconds), "running",
                         vapply(ss$duration_seconds, format_duration, character(1))),
       Status = ss$status,
