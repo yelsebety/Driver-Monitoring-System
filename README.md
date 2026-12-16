@@ -48,12 +48,20 @@ A driver logs in to the dashboard and presses **Start session**. The camera then
 - The alarm appears at the top of **every page** of admins and observers, with a short sound and the number to call. They mark it **Seen** (the driver sees that help is coming) and **Resolved**. The system never calls emergency numbers itself.
 - *Admin → Emergency history* lists every call.
 
+### Cars, Pictures and Each Driver's Own Settings
+- **Cars** (admin tab): add the fleet's cars (name, plate, model) and tick the drivers who may drive each car. A driver can have several cars and a car several drivers.
+- At **Start**, a driver with one car drives it automatically; a driver with several cars chooses one (the car of their last session is chosen first). A driver with no car cannot start. Every session remembers its car (sessions tables, Live Monitor).
+- **Each driver's own detection settings** (*Admin → a driver*): for example a lower "eyes closed" threshold for a driver whose eyes are naturally narrow, who would otherwise be called Drowsy all the time. Values not changed still come from `config.yaml`. Used from the driver's next session (camera in My dashboard).
+- **My picture**: every account (admin, observer, driver) can put its own picture, shown at the top of the page.
+- **Refreshing the page keeps you logged in** (the login is kept in that browser tab). An open page renews its login every 10 minutes; Log out or closing the tab ends it.
+
 ### Web Dashboard
 - **Live Monitor**: shows whether a session is live (driver, face check, running time), the current behavior, and the recent risky events.
 - **Overview, Statistics, Session Explorer**: charts, statistical tests and session details.
 - **Drivers and Driver Dashboard**: each driver's sessions, behaviors and driving score.
 - **Leaderboard**: driver scores with 95% confidence intervals, ranks, and tests of whether drivers really differ.
-- **Admin**: drivers, face enrollment, driver logins and other accounts, unknown sessions, and sessions to review.
+- **Cars** (admin): the fleet and which drivers may drive each car.
+- **Admin**: drivers, face enrollment, each driver's own detection settings, driver logins and other accounts, unknown sessions, and sessions to review.
 - **My dashboard** (drivers): the Start / End buttons, the driver's own profile, sessions, statistics, score and rank.
 
 ### Authentication and Access Control
@@ -113,7 +121,11 @@ The system has three programs that talk to each other only through the FastAPI b
 | `face_embeddings` | Face embeddings used for recognition |
 | `sessions` | Monitoring sessions: driver, start and end, end reason, face-check result |
 | `behavior_events` | The behavior recorded about once per second during a session |
-| `users` | Login accounts (admin, observer, driver); a driver login is linked to one driver |
+| `users` | Login accounts (admin, observer, driver); a driver login is linked to one driver; the account's picture |
+| `cars` | The fleet's cars (name, plate number, model, active) |
+| `car_assignments` | Which drivers may drive which car |
+
+`sessions.car_id` is the car chosen at Start, and `drivers.detection_settings` holds a driver's own detection values (only the ones the admin changed).
 
 - Session codes (`S36`, `S37`, ...) come from a database counter, so every session gets the next number. The camera names its CSV backup the same way.
 - Tables change only through Alembic migrations (`backend/migrations/versions/`), never by hand in the database.

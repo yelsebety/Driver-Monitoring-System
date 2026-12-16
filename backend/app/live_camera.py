@@ -2,8 +2,11 @@
 
     driver presses Start in My dashboard
         -> the browser asks "Allow camera?" and opens a WebSocket:
-           ws://127.0.0.1:8000/ws/camera?token=<the driver's login token>
-        -> the API starts the session (code S37, CSV backup S37_events.csv)
+           ws://127.0.0.1:8000/ws/camera?token=<the driver's login token>&car_id=<the chosen car>
+        -> the API checks the driver may drive that car (backend/app/routers/cars.py)
+        -> the API starts the session (code S37, CSV backup S37_events.csv) with the
+           car, and with the driver's OWN detection settings if the admin gave them
+           any (backend/app/driver_settings.py; e.g. a lower eye threshold)
     then about 10 times a second:
         browser -> API : one camera frame (a JPEG picture)
         API -> browser : the behavior, the boxes to draw, the alert to play
@@ -104,11 +107,12 @@ class DatabaseLogger:
         self._stop = threading.Event()
         self._thread = None
 
-    def start(self, driver_id):
+    def start(self, driver_id, car_id=None):
         from backend.app.routers.sessions import _next_session_code
         with SessionLocal() as db:
             for _ in range(3):
                 s = MonitoringSession(session_code=_next_session_code(db), driver_id=driver_id,
+                                      car_id=car_id,
                                       identity_status="login", status="running",
                                       verification_status="pending")
                 db.add(s)
@@ -220,7 +224,8 @@ def _load_embeddings():
 # ---------------------------------------------------------------------------
 
 class LiveSession:
-    def __init__(self, driver_id, driver_name):
+    def __init__(self, driver_id, driver_name, car_id=None, own_settings=None):
+        from backend.app import driver_settings
         from backend.core.camera import load_config
         from backend.storage.csv_logger import CsvLogger
         from backend.core.frame_processor import FrameProcessor
@@ -230,19 +235,24 @@ class LiveSession:
         if models is None:
             raise RuntimeError("The detection models could not be loaded (see the API terminal).")
         self.db = DatabaseLogger()
-        self.db.start(driver_id)
+        self.db.start(driver_id, car_id)
         log_cfg = load_config().get("logging", {})
         self.csv = CsvLogger(log_cfg.get("sessions_dir", "data/sessions"),
                              log_cfg.get("interval_seconds", 1.0), session_id=self.db.session_code)
         embeddings = _load_embeddings() if models.face_recognizer is not None else []
-        self.processor = FrameProcessor(models, driver_id, driver_name, embeddings)
+        # config.yaml with this driver's own values written in (none = config.yaml as it is)
+        self.own_settings = driver_settings.clean(own_settings)
+        cfg = driver_settings.apply_to_config(models.cfg, self.own_settings) \
+            if self.own_settings else None
+        self.processor = FrameProcessor(models, driver_id, driver_name, embeddings, cfg=cfg)
         if self.processor.verifier is None:
             # no enrolled faces / no recognition models: the admin reviews the session
             _report_verification(self.db.session_id, "not_verified", None, None)
         self.frames = 0
         self.ended = None
         print(f"[LIVE] Session {self.db.session_code} started for {driver_name} "
-              f"(CSV: {self.csv.path.name}).")
+              f"(CSV: {self.csv.path.name})"
+              + (f", own settings {self.own_settings}" if self.own_settings else "") + ".")
 
     def handle_frame(self, jpeg_bytes):
         import cv2
@@ -311,17 +321,32 @@ def _stop_was_pressed(session_id):
 # ---------------------------------------------------------------------------
 
 @router.websocket("/ws/camera")
-async def camera_socket(ws: WebSocket, token: str = ""):
+async def camera_socket(ws: WebSocket, token: str = "", car_id: str = ""):
+    from backend.app.routers.cars import car_for_driver
+
     await ws.accept()
     loop = asyncio.get_running_loop()
 
+    car_error = None
     with SessionLocal() as db:
         user = user_from_token(token, db)
         driver = db.get(Driver, user.driver_id) if user is not None and user.role == "driver" else None
         driver_name = driver.full_name if driver else None
+        own_settings = driver.detection_settings if driver else None
+        car = None
+        if driver is not None:
+            try:
+                car = car_for_driver(db, driver.driver_id, car_id)   # may this driver drive it?
+            except ValueError as e:
+                car_error = str(e)
+        car_key, car_label = (car.car_id, car.label) if car is not None else (None, None)
     if driver is None:
         await ws.send_json({"type": "error", "message": "Please log in as a driver again."})
         await ws.close(code=4401)
+        return
+    if car_error:
+        await ws.send_json({"type": "error", "message": car_error})
+        await ws.close(code=4403)
         return
 
     cam = camera_control.camera
@@ -338,7 +363,8 @@ async def camera_socket(ws: WebSocket, token: str = ""):
         await ws.send_json({"type": "loading",
                             "message": "Loading the detection models (the first time takes a few seconds)..."})
         try:
-            live = await loop.run_in_executor(_worker, LiveSession, driver.driver_id, driver_name)
+            live = await loop.run_in_executor(_worker, LiveSession, driver.driver_id, driver_name,
+                                              car_key, own_settings)
         except Exception as e:
             print(f"[LIVE] Could not start: {type(e).__name__}: {e}")
             await ws.send_json({"type": "error", "message": f"The session could not start: {e}"})
@@ -348,7 +374,8 @@ async def camera_socket(ws: WebSocket, token: str = ""):
         session_id = live.db.session_id
         _mark_camera(session_id)
         await ws.send_json({"type": "started", "session_code": live.db.session_code,
-                            "driver_name": driver_name,
+                            "driver_name": driver_name, "car": car_label,
+                            "own_settings": live.own_settings,
                             "face_check": live.processor.verifier is not None})
 
         while True:

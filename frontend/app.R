@@ -9,8 +9,11 @@
 #   admin    sees every tab, including Admin (drivers, faces, login accounts)
 #   observer sees every tab except Admin
 #   driver   sees ONLY "My dashboard": their own profile, sessions and statistics
-# Everyone can change their own password (button at the top right).
-# The login lasts 30 minutes; after that the login page comes back.
+# Everyone can change their own password and put their own picture (top right).
+# Refreshing the page (F5) keeps you logged in: the login is kept in this browser
+# TAB (sessionStorage), so another tab can still log in as someone else, and
+# closing the tab logs out. While the page is open the login is renewed every
+# 10 minutes; a page left closed for 30 minutes needs a new login.
 #
 # Data: from the database through FastAPI (uvicorn must run). If the API does not
 # answer, every tab falls back to the CSV files in data/sessions automatically.
@@ -25,7 +28,10 @@
 #   Driver Dashboard - one driver's statistics, score, sessions and events, from the database
 #   Leaderboard      - every driver's driving score (95% CI), rank, and tests of
 #                      whether the drivers really differ
+#   Cars             - (admin) the fleet: add cars, choose which drivers may drive
+#                      each car (frontend/modules/mod_cars.R)
 #   Admin            - add / edit / deactivate drivers, face enrollment status,
+#                      each driver's own detection settings,
 #                      and sessions where the driver was not recognized
 #
 # Uses only shiny, dplyr, ggplot2 and DT.
@@ -88,6 +94,7 @@ source(file.path(ROOT, "frontend", "modules", "mod_admin.R"), local = TRUE)
 source(file.path(ROOT, "frontend", "modules", "mod_my_dashboard.R"), local = TRUE)
 source(file.path(ROOT, "frontend", "modules", "mod_leaderboard.R"), local = TRUE)
 source(file.path(ROOT, "frontend", "modules", "mod_statistics.R"), local = TRUE)
+source(file.path(ROOT, "frontend", "modules", "mod_cars.R"), local = TRUE)
 
 # ---------- user interface ----------
 ui <- fluidPage(
@@ -118,6 +125,11 @@ ui <- fluidPage(
     @keyframes sos-pulse { from { box-shadow: 0 0 0 0 rgba(198,40,40,.9); }
                            to { box-shadow: 0 0 18px 6px rgba(198,40,40,.4); } }
     .sos-btn { font-size: 22px; font-weight: bold; padding: 14px 28px; }
+    .avatar { width: 38px; height: 38px; border-radius: 50%; object-fit: cover;
+              vertical-align: middle; margin-right: 8px; cursor: pointer; }
+    .avatar-letters { display: inline-flex; align-items: center; justify-content: center;
+                      background: #546e7a; color: white; font-weight: bold; font-size: 15px; }
+    .avatar-big { width: 120px; height: 120px; font-size: 44px; margin: 0 0 10px 0; cursor: default; }
     .sos-kind { width: 100%; font-size: 18px; margin-bottom: 8px; padding: 12px; }
   ")),
   # The camera in My dashboard (frontend/www/dms_camera.js)
@@ -144,6 +156,22 @@ ui <- fluidPage(
     $(document).on('keyup', '#login_password', function(e) {
       if (e.key === 'Enter') { $('#login_btn').click(); }
     });
+  ")),
+  # Staying logged in when the page is refreshed: the login token is kept in this
+  # browser tab (sessionStorage) and given back to the dashboard when the page loads
+  tags$script(HTML("
+    $(document).on('shiny:connected', function() {
+      var t = null;
+      try { t = window.sessionStorage.getItem('dms_token'); } catch (e) {}
+      Shiny.setInputValue('saved_token', t || '', {priority: 'event'});
+    });
+    Shiny.addCustomMessageHandler('dms_save_token', function(msg) {
+      try {
+        if (msg.token) window.sessionStorage.setItem('dms_token', msg.token);
+        else window.sessionStorage.removeItem('dms_token');
+      } catch (e) {}
+    });
+    $(document).on('click', '.avatar', function() { $('#my_photo').click(); });
   "))),
   uiOutput("page")
 )
@@ -166,12 +194,23 @@ topbar_ui <- function(user) {
   div(class = "topbar",
     h2("Driver Monitoring System", style = "margin:0"),
     div(class = "who",
+      uiOutput("my_avatar", inline = TRUE),
       span(user$full_name),
       span(class = "role-badge", user$role),
+      actionButton("my_photo", "My picture", class = "btn-sm"),
       actionButton("change_pw", "Change password", class = "btn-sm"),
       actionButton("logout", "Log out", class = "btn-sm")
     )
   )
+}
+
+# The account's picture, or its initials in a circle when there is none
+avatar_tag <- function(photo, name, big = FALSE) {
+  cls <- paste("avatar", if (big) "avatar-big")
+  if (!is.null(photo)) return(tags$img(class = cls, src = photo, alt = name))
+  words <- strsplit(trimws(name), "\\s+")[[1]]
+  letters <- toupper(paste(substr(head(words, 2), 1, 1), collapse = ""))
+  span(class = paste(cls, "avatar-letters"), letters)
 }
 
 main_ui <- function(user) {
@@ -237,7 +276,8 @@ main_ui <- function(user) {
       driver_dashboard_ui("drv"),
       leaderboard_ui("lb"),                 # frontend/modules/mod_leaderboard.R
 
-      # ---- 7. Admin (frontend/modules/mod_admin.R): admins only ----
+      # ---- 7. Cars and 8. Admin: admins only ----
+      if (is_admin) cars_ui("cars"),        # frontend/modules/mod_cars.R
       if (is_admin) admin_ui("adm")
     )
   )
@@ -259,14 +299,44 @@ server <- function(input, output, session) {
   # ---------- login ----------
   user <- reactiveVal(NULL)          # after login: full_name, email, role
   login_error <- reactiveVal(NULL)
+  checked_saved <- reactiveVal(FALSE)  # has the page told us its saved login yet?
 
   output$page <- renderUI({
+    if (!checked_saved()) return(div(style = "text-align:center; margin-top:120px; color:#999",
+                                     "Loading..."))
     if (is.null(user())) login_ui() else main_ui(user())
   })
 
   output$login_error <- renderUI({
     msg <- login_error()
     if (!is.null(msg)) div(class = "login-error", msg)
+  })
+
+  # Keep the login in this browser tab, so refreshing the page does not log out
+  save_token <- function(token) session$sendCustomMessage("dms_save_token", list(token = token))
+
+  # The page was (re)loaded: log back in with the saved login, if it is still valid
+  observeEvent(input$saved_token, {
+    token <- input$saved_token
+    if (is.null(user()) && nzchar(token)) {
+      api_set_token(token)
+      me <- tryCatch(api_me(), error = function(e) NULL)
+      if (is.null(me)) {                 # expired, account deactivated, or API down
+        api_clear_token()
+        save_token(NULL)
+      } else {
+        user(me)
+      }
+    }
+    checked_saved(TRUE)
+  }, once = TRUE)
+  # If the browser never answers (very old browser), show the login page anyway
+  observe({
+    invalidateLater(3000)
+    if (!isolate(checked_saved()) && isolate(is.null(input$saved_token))) {
+      if (!is.null(session$userData$waited)) checked_saved(TRUE)
+      session$userData$waited <- TRUE
+    }
   })
 
   observeEvent(input$login_btn, {
@@ -277,9 +347,11 @@ server <- function(input, output, session) {
       return()
     }
     tryCatch({
-      api_set_token(api_login(email, password))   # this browser tab's own login
+      token <- api_login(email, password)
+      api_set_token(token)                         # this browser tab's own login
       me <- api_me()
       login_error(NULL)
+      save_token(token)
       user(me)
     }, error = function(e) {
       api_clear_token()
@@ -289,10 +361,58 @@ server <- function(input, output, session) {
 
   log_out <- function(message = NULL) {
     api_clear_token()
+    save_token(NULL)
     user(NULL)
     login_error(message)
   }
-  observeEvent(input$logout, log_out())
+  observeEvent(input$logout, {
+    session$sendCustomMessage("dms_camera_stop", list())   # a driver's camera, if it runs
+    log_out()
+    session$reload()                     # a clean page for the next person
+  })
+
+  # ---------- my picture (every role) ----------
+  photo_version <- reactiveVal(0)
+  my_photo <- reactive({
+    req(user())
+    photo_version()
+    if (isTRUE(user()$has_photo) || photo_version() > 0) api_my_photo() else NULL
+  })
+  output$my_avatar <- renderUI(avatar_tag(my_photo(), user()$full_name))
+
+  observeEvent(input$my_photo, {
+    showModal(modalDialog(
+      title = "My picture",
+      div(style = "text-align:center", avatar_tag(my_photo(), user()$full_name, big = TRUE)),
+      fileInput("photo_file", "Choose a picture (JPG or PNG, up to 5 MB)", width = "100%",
+                accept = c("image/jpeg", "image/png", ".jpg", ".jpeg", ".png")),
+      helpText("It is cut to a square around the middle. Everyone who uses this account sees it",
+               "at the top of the page. It is not used for face recognition."),
+      footer = tagList(
+        if (!is.null(my_photo())) actionButton("photo_remove", "Remove picture"),
+        modalButton("Close"),
+        actionButton("photo_save", "Save picture", class = "btn-primary"))
+    ))
+  })
+  observeEvent(input$photo_save, {
+    f <- input$photo_file
+    if (is.null(f)) return(showNotification("Choose a picture first.", type = "warning"))
+    tryCatch({
+      api_upload_my_photo(f$datapath, f$name)
+      photo_version(photo_version() + 1)
+      removeModal()
+      showNotification("Your picture was saved.", type = "message")
+    }, error = function(e) showNotification(conditionMessage(e), type = "error", duration = 8))
+  })
+  observeEvent(input$photo_remove, {
+    tryCatch({
+      api_delete_my_photo()
+      u <- user(); u$has_photo <- FALSE; user(u)
+      photo_version(0)
+      removeModal()
+      showNotification("Your picture was removed.", type = "message")
+    }, error = function(e) showNotification(conditionMessage(e), type = "error"))
+  })
 
   # ---------- change my password (every role) ----------
   observeEvent(input$change_pw, {
@@ -321,13 +441,22 @@ server <- function(input, output, session) {
     }, error = function(e) pw_error(conditionMessage(e)))
   })
 
-  # The login (token) expires after 30 minutes: check once a minute
+  # The login (token) lasts 30 minutes: while the page is open, get a new one
+  # every 10 minutes, so someone using the dashboard is never logged out
   observe({
-    invalidateLater(60000)
+    invalidateLater(10 * 60000)
     req(user())
-    tryCatch(api_me(),
-             api_unauthorized = function(e) log_out("Your session expired. Please log in again."),
-             error = function(e) NULL)       # API briefly unreachable: keep the user logged in
+    if (is.null(session$userData$refresh_started)) {   # not right at login
+      session$userData$refresh_started <- TRUE
+      return()
+    }
+    tryCatch({
+      token <- api_refresh_token()
+      api_set_token(token)
+      save_token(token)
+    },
+    api_unauthorized = function(e) log_out("Your session expired. Please log in again."),
+    error = function(e) NULL)            # API briefly unreachable: keep the user logged in
   })
 
   # Admins and observers see all drivers' data; drivers only their own
@@ -427,6 +556,10 @@ server <- function(input, output, session) {
     if (tab == "leaderboard" && is.null(started$lb)) {
       leaderboard_server("lb")                                 # frontend/modules/mod_leaderboard.R
       started$lb <- TRUE
+    }
+    if (tab == "cars" && identical(user()$role, "admin") && is.null(started$cars)) {
+      cars_server("cars", versions)                            # frontend/modules/mod_cars.R
+      started$cars <- TRUE
     }
     if (tab == "admin" && identical(user()$role, "admin") && is.null(started$admin)) {
       admin_server("adm", versions)                            # frontend/modules/mod_admin.R
@@ -554,8 +687,9 @@ server <- function(input, output, session) {
           reviewed = "reviewed", none = s$identity_status)
         line("#2e7d32", "\u25CF",
              strong("LIVE: "),
-             paste(s$session_code, if (is.null(s$driver_name)) "Unknown driver" else s$driver_name,
-                   check, paste("running", format_duration(running)), sep = "  \u00B7  "))
+             paste(c(s$session_code, if (is.null(s$driver_name)) "Unknown driver" else s$driver_name,
+                     s$car_label, check, paste("running", format_duration(running))),
+                   collapse = "  \u00B7  "))
       },
       waiting = line("#78909c", "\u25CB", strong("No session running. "),
                      "The camera is waiting for a driver to log in and press Start."),

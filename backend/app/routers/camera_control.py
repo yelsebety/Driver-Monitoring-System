@@ -46,6 +46,7 @@ from backend.app.routers.auth import (
 from backend.app.schemas import (
     CameraCommand,
     CameraStatus,
+    MyCar,
     MySessionState,
     ReviewDecision,
     ReviewItem,
@@ -166,6 +167,23 @@ def _my_running_session(db: Session, user: User) -> MonitoringSession | None:
     )
 
 
+def _with_cars(db: Session, user: User, state: MySessionState) -> MySessionState:
+    """An idle driver also gets the cars they may choose at Start, and the car of
+    their last session (chosen first in the list)."""
+    from backend.app.routers.cars import my_cars
+    state.cars = [MyCar.model_validate(c) for c in my_cars(db, user.driver_id)]
+    state.last_car_id = db.scalar(
+        select(MonitoringSession.car_id)
+        .where(MonitoringSession.driver_id == user.driver_id,
+               MonitoringSession.car_id.is_not(None))
+        .order_by(MonitoringSession.started_at.desc())
+        .limit(1)
+    )
+    if not state.cars and not state.camera_busy:
+        state.message = "You have no car yet. Ask the admin to assign you a car, then press Start."
+    return state
+
+
 def _state(db: Session, user: User) -> MySessionState:
     online = camera.online()
     pending = camera.pending_now()
@@ -195,9 +213,12 @@ def _state(db: Session, user: User) -> MySessionState:
 
 @router.get("/me/session", response_model=MySessionState)
 def my_session(db: Session = Depends(get_db), current_user: User = Depends(require_driver)):
-    """Is my session running? Can I press Start?"""
+    """Is my session running? Can I press Start? (and with which cars)"""
     with camera.lock:
-        return _state(db, current_user)
+        state = _state(db, current_user)
+    if state.state == "idle":
+        state = _with_cars(db, current_user, state)
+    return state
 
 
 @router.post("/me/session/start", response_model=MySessionState, status_code=202)

@@ -4,6 +4,8 @@
 #   - add a driver
 #   - edit a driver's name / email
 #   - deactivate or re-activate a driver (their sessions are always kept)
+#   - the driver's OWN detection settings (e.g. a lower eye threshold for a
+#     driver whose eyes are naturally narrow), used from their next session
 #   - enroll a driver's face from photos (with the driver's consent), and see or
 #     remove their face samples (only dates are shown, never face data)
 #   - list of "unknown driver" sessions, and assign one to a driver by hand
@@ -201,6 +203,7 @@ admin_server <- function(id, versions = NULL) {
                    actionButton(ns("reactivate"), "Re-activate", class = "btn-success"))
         ),
         uiOutput(ns("login_box")),
+        uiOutput(ns("settings_box")),
         h5("Face samples", style = "margin-top:15px"),
         p(style = "color:#555",
           if (!is.null(d$face_consent_at) && !is.na(d$face_consent_at))
@@ -235,6 +238,76 @@ admin_server <- function(id, versions = NULL) {
           actionButton(ns("del_driver_btn"), "Delete driver...", class = "btn-danger")
         )
       )
+    })
+
+    # ---------- the driver's own detection settings ----------
+    SETTING_LABELS <- c(
+      ear_threshold = "Eyes closed below (EAR)",
+      drowsy_seconds = "Drowsy after (seconds, eyes closed)",
+      yaw_threshold = "Head turned to the side (degrees)",
+      pitch_down_threshold = "Head down (degrees)",
+      away_seconds = "Distracted after (seconds, head away)",
+      object_use_seconds = "Phone / cup / food after (seconds)")
+    settings_changed <- reactiveVal(0)
+    driver_settings <- reactive({
+      d <- selected(); req(d)
+      settings_changed()
+      tryCatch(api_driver_settings(d$driver_id), error = function(e) NULL)
+    })
+
+    output$settings_box <- renderUI({
+      st <- driver_settings()
+      req(st)
+      custom <- names(st$custom)
+      inputs <- lapply(names(SETTING_LABELS), function(key) {
+        lim <- st$limits[[key]]
+        is_own <- key %in% custom
+        column(4,
+          numericInput(ns(paste0("set_", key)), SETTING_LABELS[[key]],
+                       value = st$effective[[key]], min = lim$min, max = lim$max,
+                       step = if (key == "ear_threshold") 0.01 else 0.5, width = "100%"),
+          div(style = paste0("font-size:12px; margin-top:-10px; margin-bottom:8px; color:",
+                             if (is_own) "#ef6c00" else "#999"),
+              if (is_own) paste0("Own value (config.yaml: ", st$defaults[[key]], ")")
+              else paste0("config.yaml: ", st$defaults[[key]])))
+      })
+      div(style = "margin-top:15px; padding-top:10px; border-top:1px solid #eee",
+        h5("Detection settings for this driver"),
+        helpText("Every driver uses config.yaml unless you change a value here. Example: a driver",
+                 "whose eyes are naturally narrow (common in East Asian drivers) can have an EAR of",
+                 "about 0.20 with the eyes OPEN, so with 0.21 they are called Drowsy all the time.",
+                 "Lower 'Eyes closed below' for them (for example 0.16).",
+                 "The new values are used from their next session."),
+        fluidRow(inputs),
+        actionButton(ns("save_settings"), "Save settings", class = "btn-primary"),
+        if (length(custom) > 0)
+          actionButton(ns("reset_settings"), "Use config.yaml for everything")
+      )
+    })
+
+    observeEvent(input$save_settings, {
+      d <- selected(); req(d)
+      values <- list()
+      for (key in names(SETTING_LABELS)) {
+        v <- input[[paste0("set_", key)]]
+        if (!is.null(v) && !is.na(v)) values[[key]] <- v
+      }
+      tryCatch({
+        r <- api_update_driver_settings(d$driver_id, values)
+        n <- length(r$custom)
+        showNotification(if (n == 0) paste(d$full_name, "uses config.yaml for everything.")
+                         else sprintf("%s: %d own value(s) saved. Used from the next session.",
+                                      d$full_name, n), type = "message")
+        settings_changed(settings_changed() + 1)
+      }, error = notify_error)
+    })
+    observeEvent(input$reset_settings, {
+      d <- selected(); req(d)
+      tryCatch({
+        api_update_driver_settings(d$driver_id, list())
+        showNotification(paste(d$full_name, "uses config.yaml again."), type = "message")
+        settings_changed(settings_changed() + 1)
+      }, error = notify_error)
     })
 
     samples <- reactive({

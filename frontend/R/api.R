@@ -192,6 +192,7 @@ api_statistics_at <- function(path) {
       alert_count = as.integer(s$alert_count),
       score = if (is.null(s$score)) NA_real_ else as.numeric(s$score),   # 0-100, NA = not scored
       verification_status = if (is.null(s$verification_status)) NA_character_ else s$verification_status,
+      car = if (is.null(s$car_label)) NA_character_ else s$car_label,
       t(counts),
       check.names = FALSE,
       stringsAsFactors = FALSE
@@ -523,7 +524,7 @@ live_status_from <- function(st) {
   list(state = "live",
        session = list(session_code = st$session_code, driver_name = st$driver_name,
                       started_at = st$started_at, identity_status = st$identity_status,
-                      verification_status = st$verification_status))
+                      verification_status = st$verification_status, car_label = st$car_label))
 }
 
 # Admin: every driver with the number of face samples and sessions, in one request
@@ -647,7 +648,105 @@ change_versions <- function(ch) {
   n <- function(x) if (is.null(x)) 0 else x
   list(
     emergencies = paste(ch$boot, n(ch$emergencies)),
-    sessions = paste(ch$boot, n(ch$sessions), ch$camera),
+    # a car added / assigned changes the cars a driver can choose at Start
+    sessions = paste(ch$boot, n(ch$sessions), n(ch$cars), n(ch$car_assignments), ch$camera),
     live = paste(ch$boot, n(ch$sessions), n(ch$behavior_events), ch$camera)
   )
+}
+
+
+# ---------------------------------------------------------------------------
+# Staying logged in, and every account's picture
+# ---------------------------------------------------------------------------
+
+# A new token for the logged-in user (the dashboard asks every 10 minutes)
+api_refresh_token <- function() api_send("POST", "auth/refresh", list())$access_token
+
+# My picture as "data:image/jpeg;base64,...", ready for tags$img(src = ...), or NULL
+api_my_photo <- function() {
+  req <- request(api_base_url()) |>
+    req_url_path_append("me", "photo") |>
+    req_timeout(5) |>
+    api_authorize() |>
+    req_error(is_error = function(resp) FALSE)
+  resp <- tryCatch(req_perform(req), error = function(e) NULL)
+  if (is.null(resp) || resp_status(resp) != 200) return(NULL)
+  paste0("data:image/jpeg;base64,", jsonlite::base64_enc(resp_body_raw(resp)))
+}
+
+api_upload_my_photo <- function(path, filename = basename(path)) {
+  type <- if (grepl("\\.png$", tolower(filename))) "image/png" else "image/jpeg"
+  req <- request(api_base_url()) |>
+    req_url_path_append("me", "photo") |>
+    req_method("PUT") |>
+    req_body_multipart(file = curl::form_file(path, type = type, name = filename)) |>
+    req_timeout(30) |>
+    api_authorize() |>
+    req_error(is_error = function(resp) FALSE)
+  resp <- tryCatch(req_perform(req), error = function(e) {
+    stop("Cannot reach the API at ", api_base_url(), ". Is uvicorn running?", call. = FALSE)
+  })
+  if (resp_status(resp) >= 400) api_stop(resp_status(resp), api_error_text(resp_body_json(resp)))
+  invisible(TRUE)
+}
+
+api_delete_my_photo <- function() api_send("DELETE", "me/photo")
+
+# ---------------------------------------------------------------------------
+# Cars (admin) and the cars a driver may choose at Start
+# ---------------------------------------------------------------------------
+
+# Every car as a list of lists (each with $drivers, a list of {driver_id, full_name, is_active})
+api_cars <- function(include_inactive = TRUE) {
+  req <- request(api_base_url()) |>
+    req_url_path_append("cars") |>
+    req_url_query(include_inactive = tolower(as.character(include_inactive))) |>
+    req_timeout(10) |>
+    api_authorize() |>
+    req_error(is_error = function(resp) FALSE)
+  resp <- tryCatch(req_perform(req), error = function(e) {
+    stop("Cannot reach the API at ", api_base_url(), ". Is uvicorn running?", call. = FALSE)
+  })
+  body <- resp_body_json(resp, simplifyVector = FALSE)
+  if (resp_status(resp) >= 400) api_stop(resp_status(resp), api_error_text(body))
+  body
+}
+
+api_create_car <- function(name, plate_number, model = NULL) {
+  body <- list(name = name, plate_number = plate_number)
+  if (!is.null(model) && nzchar(trimws(model))) body$model <- trimws(model)
+  api_send("POST", "cars", body)
+}
+
+# Only the fields given are changed (model = "" removes the model)
+api_update_car <- function(car_id, name = NULL, plate_number = NULL, model = NULL, is_active = NULL) {
+  body <- list()
+  if (!is.null(name)) body$name <- name
+  if (!is.null(plate_number)) body$plate_number <- plate_number
+  if (!is.null(model)) body$model <- model
+  if (!is.null(is_active)) body$is_active <- is_active
+  api_send("PUT", paste0("cars/", car_id), body)
+}
+
+# The FULL list of drivers who may drive the car (an empty vector = nobody)
+api_set_car_drivers <- function(car_id, driver_ids) {
+  api_send("PUT", paste0("cars/", car_id, "/drivers"),
+           list(driver_ids = I(as.character(driver_ids))))
+}
+
+api_delete_car <- function(car_id) api_send("DELETE", paste0("cars/", car_id))
+
+# ---------------------------------------------------------------------------
+# A driver's own detection settings (admin)
+# ---------------------------------------------------------------------------
+
+# list(defaults, custom, effective, limits): see backend/app/driver_settings.py
+api_driver_settings <- function(driver_id) {
+  api_get(paste0("drivers/", driver_id, "/settings"))
+}
+
+# values: a named list, e.g. list(ear_threshold = 0.17). Not in the list = config.yaml.
+api_update_driver_settings <- function(driver_id, values = list()) {
+  body <- if (length(values) == 0) structure(list(), names = character()) else values
+  api_send("PUT", paste0("drivers/", driver_id, "/settings"), body)
 }

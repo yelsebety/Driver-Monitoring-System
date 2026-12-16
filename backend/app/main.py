@@ -18,12 +18,14 @@ from backend.app.database import engine
 from backend.app.routers import (
     auth,
     camera_control,
+    cars,
     dashboard,
     deletion,
     emergencies,
     drivers,
     face_embeddings,
     me,
+    photos,
     scores,
     sessions,
     users,
@@ -62,6 +64,8 @@ app.include_router(face_embeddings.router)
 app.include_router(dashboard.router)
 app.include_router(users.router)
 app.include_router(me.router)
+app.include_router(photos.router)            # /me/photo: every account's picture
+app.include_router(cars.router)              # /cars and /me/cars
 app.include_router(scores.router)
 app.include_router(changes.router)        # GET /changes: what changed (for the dashboard)
 app.include_router(live_camera.router)    # /ws/camera: the camera in My dashboard

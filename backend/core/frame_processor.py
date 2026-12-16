@@ -55,10 +55,12 @@ class SharedModels:
 class FrameProcessor:
     """One session's trackers, timers and face check."""
 
-    def __init__(self, models, driver_id, driver_name, embeddings=None, clock=None):
+    def __init__(self, models, driver_id, driver_name, embeddings=None, clock=None, cfg=None):
+        """cfg: config.yaml with this driver's own values written in
+        (backend/app/driver_settings.py); None = config.yaml as it is."""
         self.models = models
         self.clock = clock or (lambda: time.monotonic())
-        cfg = models.cfg
+        cfg = cfg or models.cfg
         hp, ear, beh = cfg["head_pose"], cfg["ear"], cfg["behavior_classifier"]
         alert_cfg = cfg.get("alert_manager", {})
 

@@ -39,6 +39,7 @@ class SessionListItem(BaseModel):
     duration_seconds: int | None
     status: str
     termination_reason: str | None
+    car_label: str | None = None
 
 
 class ExportedEvent(BaseModel):
@@ -75,6 +76,7 @@ class LiveState(BaseModel):
     seconds_since_last_event: float | None = None
     recent_events: list[LiveEvent] = []
     verification_status: str | None = None
+    car_label: str | None = None
     # The camera program (one request gives the Live Monitor everything)
     camera_online: bool = False
     camera_session_code: str | None = None   # the session the camera records now
@@ -129,6 +131,7 @@ def list_sessions(
             duration_seconds=s.duration_seconds,
             status=s.status,
             termination_reason=s.termination_reason,
+            car_label=s.car_label,
         )
         for s, name in db.execute(query).all()
     ]
@@ -251,6 +254,7 @@ def live_state(
         status=session.status,
         started_at=session.started_at,
         verification_status=session.verification_status,
+        car_label=session.car_label,
         camera_online=camera_online,
         camera_session_code=session.session_code if active_id == session.session_id else None,
         last_event_at=last,

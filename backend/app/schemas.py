@@ -180,6 +180,8 @@ class SessionRead(BaseModel):
     termination_reason: str | None
     verification_status: str | None = None     # only for sessions started with a login
     observed_driver_id: uuid.UUID | None = None
+    car_id: uuid.UUID | None = None            # the car chosen at Start (older sessions: none)
+    car_label: str | None = None               # "Car 1 (ABC 123)"
 
 
 class SessionDetail(SessionRead):
@@ -321,6 +323,8 @@ class CurrentUserRead(BaseModel):
     email: EmailStr
     role: Literal["admin", "observer", "driver"]
     driver_id: uuid.UUID | None = None      # only for role 'driver'
+    has_photo: bool = False                 # GET /me/photo gives the picture
+    photo_updated_at: datetime | None = None
 
 
 class PasswordChange(BaseModel):
@@ -384,6 +388,7 @@ class UserRead(BaseModel):
     driver_id: uuid.UUID | None = None
     driver_name: str | None = None
     is_active: bool
+    has_photo: bool = False
     created_at: datetime
 
 
@@ -406,6 +411,8 @@ class MySessionState(BaseModel):
     state: Literal["idle", "starting", "running", "stopping"]
     session: SessionRead | None = None
     message: str
+    cars: list["MyCar"] = []             # the cars this driver may choose at Start
+    last_car_id: uuid.UUID | None = None # the car of their last session (chosen first)
 
 
 class CameraStatus(BaseModel):
@@ -431,3 +438,124 @@ class ReviewDecision(BaseModel):
 class ReviewItem(SessionRead):
     driver_name: str | None = None
     observed_driver_name: str | None = None
+
+# ---------------------------------------------------------------------------
+# Cars (the admin assigns drivers; a driver picks one of their cars at Start)
+# ---------------------------------------------------------------------------
+
+def _clean_plate(value):
+    """' abc  123 ' -> 'ABC 123' (so the same plate cannot be added twice)."""
+    if value is None:
+        return None
+    return " ".join(str(value).upper().split())
+
+
+class CarCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=100, examples=["Car 1"])
+    plate_number: str = Field(min_length=2, max_length=20, examples=["ABC 123"])
+    model: str | None = Field(default=None, max_length=100, examples=["Toyota Corolla 2022"])
+
+    @field_validator("name", "model", mode="before")
+    @classmethod
+    def strip_text(cls, v):
+        if v is None:
+            return None
+        v = " ".join(str(v).split())
+        return v or None
+
+    @field_validator("plate_number", mode="before")
+    @classmethod
+    def clean_plate(cls, v):
+        return _clean_plate(v)
+
+
+class CarUpdate(BaseModel):
+    """Only the fields that are sent are changed. model "" removes the model."""
+    name: str | None = Field(default=None, min_length=1, max_length=100)
+    plate_number: str | None = Field(default=None, min_length=2, max_length=20)
+    model: str | None = Field(default=None, max_length=100)
+    is_active: bool | None = None
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def strip_name(cls, v):
+        return None if v is None else " ".join(str(v).split())
+
+    @field_validator("model", mode="before")
+    @classmethod
+    def strip_model(cls, v):
+        return None if v is None else " ".join(str(v).split())
+
+    @field_validator("plate_number", mode="before")
+    @classmethod
+    def clean_plate(cls, v):
+        return _clean_plate(v)
+
+
+class CarDriver(BaseModel):
+    driver_id: uuid.UUID
+    full_name: str
+    is_active: bool
+
+
+class CarRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    car_id: uuid.UUID
+    name: str
+    plate_number: str
+    model: str | None
+    is_active: bool
+    label: str                       # "Car 1 (ABC 123)"
+    created_at: datetime
+    drivers: list[CarDriver] = []    # who may drive it
+    session_count: int = 0
+
+
+class CarDrivers(BaseModel):
+    """PUT /cars/{id}/drivers: the full list of drivers who may drive the car."""
+    driver_ids: list[uuid.UUID] = Field(default_factory=list, max_length=500)
+
+
+class MyCar(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    car_id: uuid.UUID
+    name: str
+    plate_number: str
+    model: str | None
+    label: str
+
+
+# ---------------------------------------------------------------------------
+# A driver's own detection settings (backend/app/driver_settings.py)
+# ---------------------------------------------------------------------------
+
+class SettingLimit(BaseModel):
+    min: float
+    max: float
+    help: str
+
+
+class DriverSettingsRead(BaseModel):
+    driver_id: uuid.UUID
+    defaults: dict[str, float]       # config.yaml
+    custom: dict[str, float]         # only what the admin changed for this driver
+    effective: dict[str, float]      # what the camera uses for this driver
+    limits: dict[str, SettingLimit]
+
+
+class DriverSettingsUpdate(BaseModel):
+    """The driver's own values. A missing or null value = use config.yaml.
+    Sending {} puts the driver back on config.yaml for everything."""
+    model_config = ConfigDict(extra="forbid")
+
+    ear_threshold: float | None = Field(default=None, ge=0.10, le=0.40)
+    drowsy_seconds: float | None = Field(default=None, ge=0.5, le=10)
+    yaw_threshold: float | None = Field(default=None, ge=10, le=60)
+    pitch_down_threshold: float | None = Field(default=None, ge=5, le=45)
+    away_seconds: float | None = Field(default=None, ge=0.5, le=10)
+    object_use_seconds: float | None = Field(default=None, ge=0.5, le=10)
+
+
+MySessionState.model_rebuild()

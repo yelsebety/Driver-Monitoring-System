@@ -8,7 +8,10 @@
 # The charts and tables are the same as the staff's Driver Dashboard
 # (dashboard_body_ui / dashboard_body_server in mod_drivers.R).
 #
-# At the top: the Start / End buttons and THE CAMERA. Start opens the webcam in
+# At the top: the car, the Start / End buttons and THE CAMERA. The driver drives
+# one of the cars the admin assigned to them (Cars tab): with one car it is
+# chosen for them, with several they pick it here first (the car of their last
+# session is chosen at first). With no car, Start is not possible. Start opens the webcam in
 # this page (frontend/www/dms_camera.js): the browser sends the pictures to the
 # API, which detects the behavior, saves the session and checks the face
 # (verified, or flagged for the admin); the video with the boxes, the behavior
@@ -81,10 +84,28 @@ my_dashboard_server <- function(id, versions = NULL) {
       refresh_session()
     })
 
+    # The cars I may drive, as a named vector: label -> car_id
+    my_car_choices <- function(st) {
+      cars <- st$cars
+      if (is.null(cars) || length(cars) == 0 || NROW(cars) == 0) return(character())
+      setNames(as.character(cars$car_id), cars$label)
+    }
+
     output$session_card <- renderUI({
       st <- session_state()
       if (is.null(st)) return(NULL)
       running <- st$state %in% c("running", "stopping")
+      cars <- my_car_choices(st)
+      car_line <- if (running && !is.null(st$session$car_label)) {
+        div(style = "font-size:15px; color:#37474f", strong("Car: "), st$session$car_label)
+      } else if (!running && length(cars) == 1) {
+        div(style = "font-size:15px; color:#37474f", strong("Your car: "), names(cars))
+      } else if (!running && length(cars) > 1) {
+        last <- if (!is.null(st$last_car_id) && st$last_car_id %in% cars) st$last_car_id else cars[[1]]
+        div(style = "max-width:360px",
+            selectInput(session$ns("car"), "Which car are you driving?", choices = cars,
+                        selected = last, width = "100%"))
+      }
       check <- if (running && !is.null(st$session$verification_status)) {
         switch(st$session$verification_status,
           pending = span(style = "color:#555", "Checking your face..."),
@@ -102,7 +123,7 @@ my_dashboard_server <- function(id, versions = NULL) {
         actionButton(session$ns("end"), "Cancel", class = "btn-default btn-lg")
       } else {
         actionButton(session$ns("start"), "Start session", class = "btn-success btn-lg",
-                     disabled = if (st$camera_busy) NA else NULL)
+                     disabled = if (st$camera_busy || length(cars) == 0) NA else NULL)
       }
       div(class = "card", style = paste0("border-left:6px solid ",
                                          if (running) "#2e7d32" else "#90a4ae"),
@@ -110,6 +131,7 @@ my_dashboard_server <- function(id, versions = NULL) {
           column(8,
             div(class = "card-title", "Driving session"),
             div(style = "font-size:18px; margin:4px 0", st$message),
+            car_line,
             check,
             if (!running) div(style = "color:#999; font-size:12px",
               "Press Start when you are in the driver's seat. The session also ends by itself",
@@ -122,9 +144,14 @@ my_dashboard_server <- function(id, versions = NULL) {
 
     # Start: the browser opens the camera and connects to the API with my login
     observeEvent(input$start, {
+      cars <- my_car_choices(isolate(session_state()))
+      car_id <- if (length(cars) == 1) cars[[1]] else input$car
+      if (is.null(car_id) || !nzchar(car_id))
+        return(showNotification("Choose the car you are driving first.", type = "warning"))
       session$sendCustomMessage("dms_camera_start", list(
         ws_url = paste0(sub("^http", "ws", api_base_url()), "/ws/camera?token=",
-                        utils::URLencode(api_get_token(), reserved = TRUE)),
+                        utils::URLencode(api_get_token(), reserved = TRUE),
+                        "&car_id=", utils::URLencode(car_id, reserved = TRUE)),
         input = session$ns("camera_event")))
     })
     # End: tell the camera, and the API too (works even if this page lost the camera)

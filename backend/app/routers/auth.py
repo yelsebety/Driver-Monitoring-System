@@ -159,6 +159,17 @@ def get_me(
     return current_user
 
 
+@router.post("/refresh", response_model=TokenResponse)
+def refresh_token(current_user: User = Depends(get_current_user)):
+    """A new token for someone who is still logged in (the dashboard asks every
+    10 minutes), so an open dashboard is not logged out after 30 minutes while it
+    is being used. A closed dashboard still runs out after 30 minutes, and a
+    deactivated account gets no new token (get_current_user refuses it)."""
+    return TokenResponse(
+        access_token=create_access_token(user_id=current_user.user_id, role=current_user.role)
+    )
+
+
 @router.post("/change-password", status_code=status.HTTP_204_NO_CONTENT)
 def change_password(
     body: PasswordChange,
