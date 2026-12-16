@@ -15,7 +15,7 @@ project's tables but was not created by these tests (e.g. the real database).
 
 import os
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
@@ -379,6 +379,26 @@ def new_car(client, admin, driver_ids=(), name=None):
     return car
 
 
+def document_photo():
+    import cv2
+    import numpy as np
+    image = np.full((400, 640, 3), 230, dtype=np.uint8)
+    cv2.putText(image, "LICENCE", (40, 200), cv2.FONT_HERSHEY_SIMPLEX, 2, (40, 40, 40), 4)
+    return cv2.imencode(".jpg", image)[1].tobytes()
+
+
+def give_licence(client, admin, driver_headers, driver_id, expires_on=None):
+    """The driver uploads a licence and the admin approves it (Start needs one)."""
+    expires_on = expires_on or (date.today() + timedelta(days=400)).isoformat()
+    r = client.put("/me/documents/licence", headers=driver_headers,
+                   data={"number": "DL12345678", "expires_on": expires_on},
+                   files={"file": ("licence.jpg", document_photo(), "image/jpeg")})
+    assert r.status_code == 200, r.text
+    r = client.post(f"/drivers/{driver_id}/documents/licence/review", headers=admin,
+                    json={"decision": "approve"})
+    assert r.status_code == 200, r.text
+
+
 @pytest.fixture(scope="module")
 def drivers_with_logins(client, admin):
     """Two drivers with a login and ONE car each (picked for them at Start)."""
@@ -392,6 +412,7 @@ def drivers_with_logins(client, admin):
         out[key] = d
         out[key + "_login"] = login(client, email, "driver-pass-1")
         out[key + "_car"] = new_car(client, admin, [d["driver_id"]], name=f"Car of {key}")
+        give_licence(client, admin, out[key + "_login"], d["driver_id"])
     return out
 
 
@@ -866,6 +887,7 @@ def test_dashboard_camera_not_responding_calls_for_help(client, admin, live):
                                                "role": "driver", "driver_id": d["driver_id"]})
     me = login(client, email, "driver-pass-1")
     new_car(client, admin, [d["driver_id"]])
+    give_licence(client, admin, me, d["driver_id"])
     _FakeProcessor.script = {2: {"emergency": True, "play": "not_responding.wav",
                                  "emergency_banner": True}}
     with _connect(client, me) as ws:
@@ -936,6 +958,7 @@ def test_the_driver_chooses_one_of_their_cars(client, admin, live):
     client.post("/users", headers=admin, json={"email": email, "password": "driver-pass-1",
                                                "role": "driver", "driver_id": d["driver_id"]})
     me = login(client, email, "driver-pass-1")
+    give_licence(client, admin, me, d["driver_id"])
 
     # no car yet: Start is refused with a clear message
     state = client.get("/me/session", headers=me).json()
@@ -1078,3 +1101,173 @@ def test_an_open_dashboard_gets_a_new_token(client, admin):
     client.patch(f"/users/{user['user_id']}", headers=admin, json={"is_active": False})
     assert client.post("/auth/refresh", headers=fresh).status_code == 401
     assert client.post("/auth/refresh").status_code in (401, 403)
+
+
+# ---------------------------------------------------------------- licence and national ID
+
+def _new_driver_login(client, admin, name):
+    d = new_driver(client, admin, name)
+    email = f"doc.{uuid.uuid4().hex[:6]}@start.example"
+    client.post("/users", headers=admin, json={"email": email, "password": "driver-pass-1",
+                                               "role": "driver", "driver_id": d["driver_id"]})
+    return d, login(client, email, "driver-pass-1")
+
+
+def test_documents_upload_approve_and_privacy(client, admin, observer):
+    from sqlalchemy import text
+    d, me = _new_driver_login(client, admin, "Document Driver")
+    url = f"/drivers/{d['driver_id']}/documents"
+
+    # wrong numbers are refused with a clear message
+    for number, words in [("123", "14 digits"), ("29913150123456", "real date"), ("29901159923456", "governorate")]:
+        r = client.put("/me/documents/national_id", headers=me, data={"number": number},
+                       files={"file": ("id.jpg", document_photo(), "image/jpeg")})
+        assert r.status_code == 422 and words in r.json()["detail"], r.text
+    r = client.put("/me/documents/licence", headers=me, data={"number": "DL1", "expires_on": "2030-01-01"},
+                   files={"file": ("l.jpg", document_photo(), "image/jpeg")})
+    assert r.status_code == 422
+    r = client.put("/me/documents/licence", headers=me,
+                   data={"number": "DL998877", "expires_on": (date.today() - timedelta(days=1)).isoformat()},
+                   files={"file": ("l.jpg", document_photo(), "image/jpeg")})
+    assert r.status_code == 422 and "expired" in r.json()["detail"]
+    r = client.put("/me/documents/national_id", headers=me, data={"number": "29901150123456"},
+                   files={"file": ("id.jpg", b"not a picture", "image/jpeg")})
+    assert r.status_code == 422
+
+    # a good upload: Arabic digits and spaces are accepted, pending until the admin approves
+    r = client.put("/me/documents/national_id", headers=me, data={"number": "٢٩٩٠١١٥ ٠١٢٣٤٥٦"},
+                   files={"file": ("id.jpg", document_photo(), "image/jpeg")})
+    assert r.status_code == 200, r.text
+    assert (r.json()["status"], r.json()["number_masked"]) == ("pending", "2990******3456")
+
+    # observers see the masked number only, never the photo or the full number
+    docs = client.get(url, headers=observer).json()
+    assert docs[0]["number_masked"] == "2990******3456" and "29901150123456" not in str(docs)
+    assert client.get(f"{url}/national_id/photo", headers=observer).status_code == 403
+    assert client.get(f"{url}/national_id/number", headers=observer).status_code == 403
+    assert client.post(f"{url}/national_id/review", headers=observer, json={"decision": "approve"}).status_code == 403
+    # another driver cannot see them either
+    assert client.get(url, headers=me).status_code == 403
+
+    # the admin opens the number and the photo: both are logged
+    assert client.get(f"{url}/national_id/number", headers=admin).json()["number"] == "29901150123456"
+    r = client.get(f"{url}/national_id/photo", headers=admin)
+    assert r.status_code == 200 and r.headers["content-type"] == "image/jpeg"
+    log = client.get("/documents/access-log", headers=admin).json()
+    assert {(x["action"], x["driver_name"]) for x in log[:3]} >= {("view_number", "Document Driver"),
+                                                                ("view_photo", "Document Driver")}
+    assert client.get("/documents/access-log", headers=observer).status_code == 403
+
+    # stored encrypted: the database does not contain the number or a JPEG
+    from backend.app.database import engine
+    with engine.connect() as conn:
+        raw_number, raw_photo = conn.execute(text(
+            "SELECT number_encrypted, photo_encrypted FROM driver_documents WHERE driver_id = :d"),
+            {"d": d["driver_id"]}).one()
+    assert b"29901150123456" not in bytes(raw_number) and not bytes(raw_photo).startswith(b"\xff\xd8")
+
+    # reject needs a reason; the driver sees it
+    assert client.post(f"{url}/national_id/review", headers=admin, json={"decision": "reject"}).status_code == 422
+    client.post(f"{url}/national_id/review", headers=admin, json={"decision": "reject", "reason": "Blurry photo"})
+    mine = client.get("/me/documents", headers=me).json()
+    assert (mine[0]["status"], mine[0]["reject_reason"]) == ("rejected", "Blurry photo")
+    # a new upload goes back to pending
+    client.put("/me/documents/national_id", headers=me, data={"number": "29901150123456"},
+               files={"file": ("id.jpg", document_photo(), "image/jpeg")})
+    assert client.get("/me/documents", headers=me).json()[0]["status"] == "pending"
+
+
+def test_no_valid_licence_no_session(client, admin, live):
+    d, me = _new_driver_login(client, admin, "Licence Driver")
+    car = new_car(client, admin, [d["driver_id"]])
+
+    def start_message():
+        with _connect(client, me) as ws:
+            msg = ws.receive_json()
+            if msg["type"] == "error":
+                return msg["message"]
+            _until(ws, "started")
+            ws.send_json({"type": "stop"})
+            _until(ws, "ended")
+            return "started"
+
+    # no licence
+    state = client.get("/me/session", headers=me).json()
+    assert "upload your driving licence" in state["blocked_reason"]
+    assert "upload your driving licence" in start_message()
+    # uploaded, waiting for approval
+    client.put("/me/documents/licence", headers=me, data={"number": "DL555666", "expires_on": "2031-05-01"},
+               files={"file": ("l.jpg", document_photo(), "image/jpeg")})
+    assert "waiting for the admin" in start_message()
+    # approved: the session starts
+    client.post(f"/drivers/{d['driver_id']}/documents/licence/review", headers=admin, json={"decision": "approve"})
+    assert client.get("/me/session", headers=me).json()["blocked_reason"] is None
+    assert start_message() == "started"
+    # expired (the date passes): blocked again, with the date
+    from backend.app.database import SessionLocal
+    from backend.app.models import DriverDocument
+    with SessionLocal() as db:
+        doc = db.query(DriverDocument).filter_by(driver_id=d["driver_id"], kind="licence").one()
+        doc.expires_on = date.today() - timedelta(days=3)
+        db.commit()
+    assert "expired on" in start_message()
+    lic = client.get("/me/licence", headers=me).json()
+    assert lic["state"] == "expired" and lic["days_left"] == -3 and "3 days ago" in lic["message"]
+
+
+def test_licence_status_words():
+    from backend.app.routers.documents import how_long, licence_status
+    from backend.app.models import DriverDocument
+    today = date(2026, 12, 16)
+    doc = DriverDocument(kind="licence", status="approved", expires_on=date(2027, 3, 1))
+    assert licence_status(doc, today).state == "valid" and how_long(75) == "2 months 15 days"
+    doc.expires_on = date(2027, 1, 5)
+    st = licence_status(doc, today)
+    assert (st.state, st.days_left, st.blocks_start) == ("expiring", 20, False)
+    doc.expires_on = date(2026, 12, 10)
+    st = licence_status(doc, today)
+    assert (st.state, st.blocks_start) == ("expired", True) and "6 days ago" in st.message
+    assert how_long(800) == "2 years 2 months"
+    assert licence_status(None, today).state == "missing"
+
+
+def test_alerts_and_driver_overview(client, admin, observer):
+    d, me = _new_driver_login(client, admin, "Alert Driver")
+    give_licence(client, admin, me, d["driver_id"], expires_on=(date.today() + timedelta(days=10)).isoformat())
+    client.put("/me/documents/national_id", headers=me, data={"number": "29901150123456"},
+               files={"file": ("id.jpg", document_photo(), "image/jpeg")})
+    a = client.get("/alerts", headers=observer).json()
+    mine = {x["kind"] for x in a["items"] if x["driver_id"] == d["driver_id"]}
+    assert {"licence_expiring", "document_pending", "no_car"} <= mine
+    assert "licence_missing" not in mine and "national_id_missing" not in mine
+    assert a["counts"]["warning"] >= 1 and a["items"][0]["level"] in ("danger", "warning")
+    over = {x["full_name"]: x for x in client.get("/documents/overview", headers=observer).json()}
+    row = over["Alert Driver"]
+    assert row["licence"]["state"] == "expiring" and row["licence"]["days_left"] == 10
+    assert (row["national_id_status"], row["national_id_masked"]) == ("pending", "2990******3456")
+    assert client.get("/alerts", headers=me).status_code == 403
+
+
+def test_score_trend_is_reported(client, admin, observer):
+    d, me = _new_driver_login(client, admin, "Trend Driver")
+    for drowsy in (0, 0, 0, 40, 40, 40):          # good sessions first, then much worse
+        record_session(client, d["driver_id"], drowsy=drowsy, normal=100 - drowsy)
+    rank = client.get("/me/rank", headers=me).json()
+    assert rank["trend"] is not None and rank["trend"] < -10
+    board = {r["full_name"]: r for r in client.get("/leaderboard", headers=observer).json()["drivers"]}
+    assert board["Trend Driver"]["trend"] == rank["trend"]
+    falling = [x for x in client.get("/alerts", headers=admin).json()["items"]
+               if x["driver_id"] == d["driver_id"] and x["kind"] == "score_falling"]
+    assert len(falling) == 1
+
+
+def test_driver_picture_for_staff(client, observer, drivers_with_logins):
+    import cv2
+    import numpy as np
+    d2 = drivers_with_logins["d2"]
+    assert client.get(f"/drivers/{d2['driver_id']}/photo", headers=observer).status_code == 404
+    png = cv2.imencode(".png", np.zeros((300, 300, 3), dtype=np.uint8))[1].tobytes()
+    client.put("/me/photo", headers=drivers_with_logins["d2_login"], files={"file": ("me.png", png, "image/png")})
+    r = client.get(f"/drivers/{d2['driver_id']}/photo", headers=observer)
+    assert r.status_code == 200 and r.headers["content-type"] == "image/jpeg"
+    client.delete("/me/photo", headers=drivers_with_logins["d2_login"])

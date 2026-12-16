@@ -38,6 +38,7 @@ my_dashboard_ui <- function(id) {
            "(look straight at the road, then press it)")
     ),
     uiOutput(ns("sos_card")),
+    my_documents_ui(ns("docs")),          # licence and national ID (frontend/modules/mod_documents.R)
     uiOutput(ns("profile")),
     fluidRow(
       column(5, dateRangeInput(ns("dates"), "My sessions between",
@@ -123,7 +124,8 @@ my_dashboard_server <- function(id, versions = NULL) {
         actionButton(session$ns("end"), "Cancel", class = "btn-default btn-lg")
       } else {
         actionButton(session$ns("start"), "Start session", class = "btn-success btn-lg",
-                     disabled = if (st$camera_busy || length(cars) == 0) NA else NULL)
+                     disabled = if (st$camera_busy || length(cars) == 0 || !is.null(st$blocked_reason))
+                                  NA else NULL)
       }
       div(class = "card", style = paste0("border-left:6px solid ",
                                          if (running) "#2e7d32" else "#90a4ae"),
@@ -172,6 +174,9 @@ my_dashboard_server <- function(id, versions = NULL) {
         showNotification(ev$message, type = "warning", duration = 12)
       refresh_session()
     })
+
+    # ---------- my documents: a new upload may change whether I can start ----------
+    my_documents_server("docs", on_change = function() refresh_session())
 
     # ---------- SOS ----------
     my_calls <- reactiveVal(list())
@@ -317,8 +322,23 @@ rank_card <- function(r) {
   else "Rank 1 = the safest driver. Other drivers' names and scores are private."
   div(class = "card",
     div(class = "card-title", "My rank"),
-    div(class = "card-value", style = paste0("color:", score_color(if (is.null(r$mean)) NA else r$mean)), big),
+    div(class = "card-value", style = paste0("color:", score_color(if (is.null(r$mean)) NA else r$mean)),
+        big, trend_tag(r$trend)),
     div(style = "color:#555", score_line),
+    if (!is.null(r$trend)) div(style = "color:#555", trend_sentence(r$trend)),
     div(style = "color:#999; font-size:12px", why)
   )
+}
+
+# The score trend (backend/app/scoring.py score_trend): last 3 sessions minus the 3 before
+trend_tag <- function(trend) {
+  if (is.null(trend) || is.na(trend)) return(NULL)
+  cls <- if (trend >= 3) "trend-up" else if (trend <= -3) "trend-down" else "trend-flat"
+  arrow <- if (trend >= 3) "arrow-trend-up" else if (trend <= -3) "arrow-trend-down" else "arrow-right"
+  span(class = paste("trend", cls), icon(arrow), sprintf("%+.0f", trend))
+}
+trend_sentence <- function(trend) {
+  if (trend >= 3) sprintf("Getting better: your last sessions scored %.0f points more than the ones before.", trend)
+  else if (trend <= -3) sprintf("Careful: your last sessions scored %.0f points less than the ones before.", -trend)
+  else "Steady: your last sessions scored about the same as the ones before."
 }

@@ -55,11 +55,24 @@ A driver logs in to the dashboard and presses **Start session**. The camera then
 - **My picture**: every account (admin, observer, driver) can put its own picture, shown at the top of the page.
 - **Refreshing the page keeps you logged in** (the login is kept in that browser tab). An open page renews its login every 10 minutes; Log out or closing the tab ends it.
 
+### Driver Documents (Licence and National ID)
+- In *My dashboard* the driver uploads a photo of their **driving licence** (number + expiry date) and **national ID** (14-digit Egyptian number, checked: century, real birth date, governorate code).
+- The admin checks each one and presses **Approve** or **Reject** (with a reason the driver sees). A new upload waits for approval again.
+- **A driver can only start a session with an approved licence that has not expired** (`config.yaml` → `documents`).
+- Everywhere the licence shows how long it is still valid: green "expires in 1 year 2 months", orange within 30 days, red "expired 5 days ago".
+- **Privacy:** numbers and photos are stored **encrypted** (`DOCUMENTS_KEY` in `.env`); photos are re-saved without hidden data (e.g. GPS). Observers see numbers masked (`2990******3456`) and no photos; only the admin can show a full number or open a photo, and every look is written in an access log (*Admin → Who looked at the documents*). Deleting a driver deletes their documents.
+
+### Alerts, Score Trend, Phone Camera
+- **Alerts** tab (admin, observer), with a badge showing the number of warnings: expired / expiring / missing licences, documents to approve, falling scores, drivers without a car or national ID.
+- **Score trend:** the last 3 sessions against the 3 before (an arrow on the driver's rank card and in the Leaderboard).
+- **A phone as the camera:** `python start_system.py --phone` opens the whole system on `https://<this computer>:8443` for phones on the same Wi-Fi (browsers allow the camera only on https). The phone uses its front camera.
+
 ### Web Dashboard
 - **Live Monitor**: shows whether a session is live (driver, face check, running time), the current behavior, and the recent risky events.
 - **Overview, Statistics, Session Explorer**: charts, statistical tests and session details.
 - **Drivers and Driver Dashboard**: each driver's sessions, behaviors and driving score.
 - **Leaderboard**: driver scores with 95% confidence intervals, ranks, and tests of whether drivers really differ.
+- **Alerts** (admin, observer): everything that needs attention, in one list.
 - **Cars** (admin): the fleet and which drivers may drive each car.
 - **Admin**: drivers, face enrollment, each driver's own detection settings, driver logins and other accounts, unknown sessions, and sessions to review.
 - **My dashboard** (drivers): the Start / End buttons, the driver's own profile, sessions, statistics, score and rank.
@@ -124,6 +137,8 @@ The system has three programs that talk to each other only through the FastAPI b
 | `users` | Login accounts (admin, observer, driver); a driver login is linked to one driver; the account's picture |
 | `cars` | The fleet's cars (name, plate number, model, active) |
 | `car_assignments` | Which drivers may drive which car |
+| `driver_documents` | Each driver's licence and national ID: encrypted number and photo, masked number, expiry, approval |
+| `document_access_log` | Who uploaded, looked at, approved or rejected a document, and when |
 
 `sessions.car_id` is the car chosen at Start, and `drivers.detection_settings` holds a driver's own detection values (only the ones the admin changed).
 

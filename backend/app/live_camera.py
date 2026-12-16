@@ -323,6 +323,7 @@ def _stop_was_pressed(session_id):
 @router.websocket("/ws/camera")
 async def camera_socket(ws: WebSocket, token: str = "", car_id: str = ""):
     from backend.app.routers.cars import car_for_driver
+    from backend.app.routers.documents import licence_problem
 
     await ws.accept()
     loop = asyncio.get_running_loop()
@@ -335,10 +336,12 @@ async def camera_socket(ws: WebSocket, token: str = "", car_id: str = ""):
         own_settings = driver.detection_settings if driver else None
         car = None
         if driver is not None:
-            try:
-                car = car_for_driver(db, driver.driver_id, car_id)   # may this driver drive it?
-            except ValueError as e:
-                car_error = str(e)
+            car_error = licence_problem(db, driver.driver_id)        # approved, not expired licence?
+            if not car_error:
+                try:
+                    car = car_for_driver(db, driver.driver_id, car_id)   # may this driver drive it?
+                except ValueError as e:
+                    car_error = str(e)
         car_key, car_label = (car.car_id, car.label) if car is not None else (None, None)
     if driver is None:
         await ws.send_json({"type": "error", "message": "Please log in as a driver again."})

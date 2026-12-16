@@ -20,6 +20,13 @@ class Settings(BaseSettings):
     # Camera service authentication
     camera_api_key: str = Field(min_length=32)
 
+    # Key that encrypts the drivers' documents (licence, national ID). Everyone who
+    # uses the same database must have the SAME key in their .env, or the documents
+    # cannot be opened. Make one with:  python -m backend.app.crypto
+    # Empty: a key is made from JWT_SECRET_KEY (works, but then changing that secret
+    # makes the stored documents unreadable).
+    documents_key: str | None = None
+
     model_config = SettingsConfigDict(
         env_file=PROJECT_ROOT / ".env",
         env_file_encoding="utf-8",

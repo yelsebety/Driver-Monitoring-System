@@ -47,4 +47,7 @@ pydantic[email]>=2.0
 python-multipart>=0.0.9
 pwdlib[argon2]>=0.2
 pyjwt>=2.8
+
+# --- Encryption of the drivers' documents (licence, national ID) ---
+cryptography>=42
 pgvector>=0.3.0

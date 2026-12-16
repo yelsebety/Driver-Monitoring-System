@@ -16,11 +16,13 @@ from sqlalchemy import text
 from backend.app import changes, live_camera
 from backend.app.database import engine
 from backend.app.routers import (
+    alerts,
     auth,
     camera_control,
     cars,
     dashboard,
     deletion,
+    documents,
     emergencies,
     drivers,
     face_embeddings,
@@ -66,6 +68,8 @@ app.include_router(users.router)
 app.include_router(me.router)
 app.include_router(photos.router)            # /me/photo: every account's picture
 app.include_router(cars.router)              # /cars and /me/cars
+app.include_router(documents.router)         # licence and national ID
+app.include_router(alerts.router)            # GET /alerts
 app.include_router(scores.router)
 app.include_router(changes.router)        # GET /changes: what changed (for the dashboard)
 app.include_router(live_camera.router)    # /ws/camera: the camera in My dashboard

@@ -4,6 +4,9 @@
 #   - add a driver
 #   - edit a driver's name / email
 #   - deactivate or re-activate a driver (their sessions are always kept)
+#   - the driver's licence and national ID: show the full number, open the photo,
+#     approve or reject (frontend/modules/mod_documents.R); every look is logged
+#     and listed under "Who looked at the documents"
 #   - the driver's OWN detection settings (e.g. a lower eye threshold for a
 #     driver whose eyes are naturally narrow), used from their next session
 #   - enroll a driver's face from photos (with the driver's consent), and see or
@@ -72,6 +75,11 @@ admin_ui <- function(id) {
     helpText("Every call for help: the SOS button, the S key on the camera, and the automatic",
              "'driver not responding' alarm. Open ones also appear at the top of every page."),
     DTOutput(ns("emergency_table")),
+    hr(),
+    h4("Who looked at the documents"),
+    helpText("Every time an admin showed a full licence / ID number or opened a photo, approved or",
+             "rejected a document, and every upload by a driver. Newest first."),
+    DTOutput(ns("access_log")),
     hr(),
     h4("Delete a session"),
     helpText("Removes a finished session and all its events for good, for example a test",
@@ -203,6 +211,7 @@ admin_server <- function(id, versions = NULL) {
                    actionButton(ns("reactivate"), "Re-activate", class = "btn-success"))
         ),
         uiOutput(ns("login_box")),
+        div(style = "margin-top:15px", driver_card_ui(ns("doc_card"))),
         uiOutput(ns("settings_box")),
         h5("Face samples", style = "margin-top:15px"),
         p(style = "color:#555",
@@ -238,6 +247,28 @@ admin_server <- function(id, versions = NULL) {
           actionButton(ns("del_driver_btn"), "Delete driver...", class = "btn-danger")
         )
       )
+    })
+
+    # ---------- the driver's documents ----------
+    docs_changed <- reactiveVal(0)
+    driver_card_server("doc_card", selected, is_admin = TRUE,
+                       on_change = function() docs_changed(docs_changed() + 1))
+
+    output$access_log <- renderDT({
+      input$refresh
+      docs_changed()
+      log <- tryCatch(api_document_access_log(300), error = function(e) list())
+      validate(need(length(log) > 0, "Nobody has looked at a document yet."))
+      action <- c(upload = "Uploaded (driver)", view_number = "Showed the full number",
+                  view_photo = "Opened the photo", approve = "Approved", reject = "Rejected")
+      shown <- data.frame(
+        When = vapply(log, function(x) format(parse_api_time(x$at), "%Y-%m-%d %H:%M:%S"), ""),
+        Who = vapply(log, function(x) if (is.null(x$user_name)) "-" else x$user_name, ""),
+        Action = vapply(log, function(x) unname(action[x$action]), ""),
+        Document = vapply(log, function(x) DOC_LABELS[[x$kind]], ""),
+        Driver = vapply(log, function(x) if (is.null(x$driver_name)) "-" else x$driver_name, ""),
+        check.names = FALSE)
+      datatable(shown, rownames = FALSE, selection = "none", options = list(dom = "tp", pageLength = 10))
     })
 
     # ---------- the driver's own detection settings ----------

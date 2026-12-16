@@ -100,6 +100,8 @@ source(file.path(ROOT, "frontend", "modules", "mod_my_dashboard.R"), local = TRU
 source(file.path(ROOT, "frontend", "modules", "mod_leaderboard.R"), local = TRUE)
 source(file.path(ROOT, "frontend", "modules", "mod_statistics.R"), local = TRUE)
 source(file.path(ROOT, "frontend", "modules", "mod_cars.R"), local = TRUE)
+source(file.path(ROOT, "frontend", "modules", "mod_documents.R"), local = TRUE)
+source(file.path(ROOT, "frontend", "modules", "mod_alerts.R"), local = TRUE)
 
 # ---------- user interface ----------
 ui <- fluidPage(
@@ -175,6 +177,18 @@ ui <- fluidPage(
       setTimeout(function() { h.classList.remove('theme-anim'); }, 450);
     };
     $(document).on('click', '.theme-btn, .theme-item', function(e) { e.preventDefault(); dmsToggleTheme(); });
+    // the number of warnings on the Alerts tab
+    // (kept and applied again until the tab exists: it can arrive before the tabs are drawn)
+    window.dmsAlertCount = 0;
+    function dmsShowBadge(tries) {
+      var b = $('#alerts-badge');
+      if (!b.length) { if (tries > 0) setTimeout(function() { dmsShowBadge(tries - 1); }, 300); return; }
+      if (window.dmsAlertCount > 0) b.text(window.dmsAlertCount).addClass('on'); else b.text('').removeClass('on');
+    }
+    Shiny.addCustomMessageHandler('dms_alert_badge', function(msg) {
+      window.dmsAlertCount = msg.n;
+      dmsShowBadge(30);
+    });
     // the thin bar at the top while the dashboard is working
     $(function() { $('body').append('<div id=\"dms-busy\"></div>'); });
     $(document).on('keydown', function(e) { if (e.key === 'Escape') $('.acct.open').removeClass('open'); });
@@ -378,6 +392,7 @@ main_ui <- function(user) {
       drivers_list_ui("drv"),
       driver_dashboard_ui("drv"),
       leaderboard_ui("lb"),                 # frontend/modules/mod_leaderboard.R
+      alerts_ui("al"),                      # frontend/modules/mod_alerts.R
 
       # ---- 7. Cars and 8. Admin: admins only ----
       if (is_admin) cars_ui("cars"),        # frontend/modules/mod_cars.R
@@ -663,17 +678,31 @@ server <- function(input, output, session) {
       started$me <- TRUE
     }
   })
+  # The Alerts tab starts at login (its badge shows the number of warnings on every page)
+  start_alerts <- function() {
+    if (!is.null(started$alerts)) return()
+    started$alerts <- TRUE
+    alerts_server("al", versions, open_driver = function(driver_id) {
+      wanted_driver(driver_id)
+      updateTabsetPanel(session, "main_tabs", selected = "driver_dashboard")
+    })
+  }
+  wanted_driver <- reactiveVal(NULL)     # "open this driver" from the Alerts tab
+  observeEvent(user(), { if (is_staff()) start_alerts() })
+
   observeEvent(input$main_tabs, {
     req(is_staff())
     tab <- input$main_tabs
     if (tab %in% c("drivers", "driver_dashboard") && is.null(started$drivers)) {
-      drivers_server("drv", parent_session = session)        # frontend/modules/mod_drivers.R
+      drivers_server("drv", parent_session = session,         # frontend/modules/mod_drivers.R
+                     is_admin = identical(user()$role, "admin"), wanted = wanted_driver)
       started$drivers <- TRUE
     }
     if (tab == "leaderboard" && is.null(started$lb)) {
       leaderboard_server("lb")                                 # frontend/modules/mod_leaderboard.R
       started$lb <- TRUE
     }
+    if (tab == "alerts" && is.null(started$alerts)) start_alerts()
     if (tab == "cars" && identical(user()$role, "admin") && is.null(started$cars)) {
       cars_server("cars", versions)                            # frontend/modules/mod_cars.R
       started$cars <- TRUE
@@ -804,9 +833,9 @@ server <- function(input, output, session) {
           reviewed = "reviewed", none = s$identity_status)
         line("#2e7d32", "\u25CF",
              strong("LIVE: "),
-             paste(c(s$session_code, if (is.null(s$driver_name)) "Unknown driver" else s$driver_name,
+             utf8(paste(c(s$session_code, if (is.null(s$driver_name)) "Unknown driver" else s$driver_name,
                      s$car_label, check, paste("running", format_duration(running))),
-                   collapse = "  \u00B7  "))
+                   collapse = "  \u00B7  ")))
       },
       waiting = line("#78909c", "\u25CB", strong("No session running. "),
                      "The camera is waiting for a driver to log in and press Start."),

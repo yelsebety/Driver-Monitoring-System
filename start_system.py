@@ -28,6 +28,7 @@ DASHBOARD_URL = "http://127.0.0.1:3838"
 
 API_PORT = 8000
 DASHBOARD_PORT = 3838
+PHONE_PORT = 8443          # --phone: https://<this computer>:8443 (backend/phone_proxy.py)
 
 processes = []
 
@@ -57,7 +58,7 @@ def check_python_environment():
 import importlib.util, sys
 names = ["cv2", "mediapipe", "ultralytics", "fastapi", "uvicorn", "yaml", "pandas",
          "sqlalchemy", "psycopg", "pydantic_settings", "jwt", "multipart", "pwdlib",
-         "pgvector", "email_validator", "httpx", "websockets"]
+         "pgvector", "email_validator", "httpx", "websockets", "cryptography"]
 missing = [n for n in names if importlib.util.find_spec(n) is None]
 if missing:
     print("Missing: " + ", ".join(missing), file=sys.stderr)
@@ -357,6 +358,17 @@ def start_dashboard():
     return process
 
 
+def start_phone_address():
+    """--phone: the whole system over HTTPS on the Wi-Fi, so a phone can be the camera."""
+    if port_is_open(PHONE_PORT):
+        raise RuntimeError(f"Port {PHONE_PORT} is already occupied. Close the other program first.")
+    from backend.phone_proxy import lan_address, make_certificate
+    address = lan_address()
+    make_certificate(address)
+    start_process([PYTHON, "-m", "backend.phone_proxy"], "Phone address (HTTPS)")
+    return f"https://{address}:{PHONE_PORT}"
+
+
 def start_camera(driver=None):
     command = [
         PYTHON,
@@ -417,6 +429,13 @@ def parse_args():
     )
 
     parser.add_argument(
+        "--phone",
+        action="store_true",
+        help="Also open the system on https://<this computer>:8443, so a phone on the "
+             "same Wi-Fi can log in and use its camera (browsers allow the camera only on https).",
+    )
+
+    parser.add_argument(
         "--rscript",
         help="Full path of Rscript.exe, if it is not found automatically.",
     )
@@ -449,6 +468,7 @@ def main():
         dashboard = start_dashboard()
         if camera_window:
             start_camera(args.driver)
+        phone_url = start_phone_address() if args.phone else None
 
         if api is not None:
             wait_for_http(f"{API_URL}/health", api, "FastAPI")
@@ -466,6 +486,10 @@ def main():
         print(f"  API docs:  {API_URL}/docs")
 
         print("  Camera:    in My dashboard - a driver logs in and presses Start")
+        if phone_url:
+            print(f"  Phone:     {phone_url}")
+            print("             same Wi-Fi; the first time tap Advanced -> Proceed (own certificate),")
+            print("             and if Windows asks, allow Python on PRIVATE networks.")
         if camera_window:
             print("             (+ the camera program window: --camera-window)")
 

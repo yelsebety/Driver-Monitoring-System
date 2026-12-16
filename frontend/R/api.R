@@ -408,7 +408,8 @@ api_leaderboard <- function() {
   if (length(rows) == 0 || NROW(rows) == 0) {
     drivers <- data.frame(rank = integer(), driver_id = character(), full_name = character(),
                           scored_sessions = integer(), mean = numeric(), sd = numeric(),
-                          ci_low = numeric(), ci_high = numeric(), stringsAsFactors = FALSE)
+                          ci_low = numeric(), ci_high = numeric(), trend = numeric(),
+                          stringsAsFactors = FALSE)
     scores <- data.frame(driver = character(), score = numeric(), stringsAsFactors = FALSE)
   } else {
     drivers <- data.frame(
@@ -418,6 +419,7 @@ api_leaderboard <- function() {
       scored_sessions = as.integer(rows$scored_sessions),
       mean = num(rows$mean), sd = num(rows$sd),
       ci_low = num(rows$ci_low), ci_high = num(rows$ci_high),
+      trend = if (is.null(rows$trend)) NA_real_ else num(rows$trend),
       stringsAsFactors = FALSE
     )
     scores <- do.call(rbind, lapply(seq_len(nrow(rows)), function(i) {
@@ -750,3 +752,87 @@ api_update_driver_settings <- function(driver_id, values = list()) {
   body <- if (length(values) == 0) structure(list(), names = character()) else values
   api_send("PUT", paste0("drivers/", driver_id, "/settings"), body)
 }
+
+# ---------------------------------------------------------------------------
+# The drivers' documents (licence, national ID), the alerts
+# ---------------------------------------------------------------------------
+
+# GET a picture and return it as "data:image/jpeg;base64,..." (NULL if there is none)
+api_picture <- function(path) {
+  req <- request(api_base_url()) |>
+    req_url_path_append(path) |>
+    req_timeout(10) |>
+    api_authorize() |>
+    req_error(is_error = function(resp) FALSE)
+  resp <- tryCatch(req_perform(req), error = function(e) NULL)
+  if (is.null(resp) || resp_status(resp) != 200) return(NULL)
+  paste0("data:image/jpeg;base64,", jsonlite::base64_enc(resp_body_raw(resp)))
+}
+
+# A JSON answer as plain lists (not data frames), for small nested answers
+api_get_list <- function(path, query = list(), timeout_seconds = 10) {
+  req <- request(api_base_url()) |>
+    req_url_path_append(path) |>
+    req_url_query(!!!query) |>
+    req_timeout(timeout_seconds) |>
+    api_authorize() |>
+    req_error(is_error = function(resp) FALSE)
+  resp <- tryCatch(req_perform(req), error = function(e) {
+    stop("Cannot reach the API at ", api_base_url(), ". Is uvicorn running?", call. = FALSE)
+  })
+  body <- resp_body_json(resp, simplifyVector = FALSE)
+  if (resp_status(resp) >= 400) api_stop(resp_status(resp), api_error_text(body))
+  body
+}
+
+# Documents as a named list: $licence and $national_id (NULL when not uploaded)
+docs_by_kind <- function(docs) {
+  out <- list(licence = NULL, national_id = NULL)
+  for (d in docs) out[[d$kind]] <- d
+  out
+}
+
+# A driver: my documents and my licence status
+api_my_documents <- function() docs_by_kind(api_get_list("me/documents"))
+api_my_licence <- function() api_get_list("me/licence")
+api_my_document_photo <- function(kind) api_picture(paste0("me/documents/", kind, "/photo"))
+
+# A driver uploads a document. expires_on: "YYYY-MM-DD" (licence only)
+api_upload_my_document <- function(kind, path, filename, number, expires_on = NULL) {
+  type <- if (grepl("\\.png$", tolower(filename))) "image/png" else "image/jpeg"
+  fields <- list(file = curl::form_file(path, type = type, name = filename), number = number)
+  if (!is.null(expires_on)) fields$expires_on <- as.character(expires_on)
+  req <- request(api_base_url()) |>
+    req_url_path_append("me", "documents", kind) |>
+    req_method("PUT") |>
+    req_body_multipart(!!!fields) |>
+    req_timeout(60) |>
+    api_authorize() |>
+    req_error(is_error = function(resp) FALSE)
+  resp <- tryCatch(req_perform(req), error = function(e) {
+    stop("Cannot reach the API at ", api_base_url(), ". Is uvicorn running?", call. = FALSE)
+  })
+  if (resp_status(resp) >= 400) api_stop(resp_status(resp), api_error_text(resp_body_json(resp)))
+  invisible(resp_body_json(resp))
+}
+
+# Staff: one driver's documents (numbers masked), every driver's status, the picture
+api_driver_documents <- function(driver_id) docs_by_kind(api_get_list(paste0("drivers/", driver_id, "/documents")))
+api_documents_overview <- function(include_inactive = TRUE)
+  api_get_list("documents/overview", query = list(include_inactive = tolower(as.character(include_inactive))))
+api_driver_photo <- function(driver_id) api_picture(paste0("drivers/", driver_id, "/photo"))
+
+# Admin only (each call is logged by the API)
+api_document_number <- function(driver_id, kind)
+  api_get_list(paste0("drivers/", driver_id, "/documents/", kind, "/number"))$number
+api_document_photo <- function(driver_id, kind)
+  api_picture(paste0("drivers/", driver_id, "/documents/", kind, "/photo"))
+api_review_document <- function(driver_id, kind, decision, reason = NULL) {
+  body <- list(decision = decision)
+  if (!is.null(reason)) body$reason <- reason
+  api_send("POST", paste0("drivers/", driver_id, "/documents/", kind, "/review"), body)
+}
+api_document_access_log <- function(limit = 200) api_get_list("documents/access-log", query = list(limit = limit))
+
+# Admin and observer: everything that needs attention
+api_alerts <- function() api_get_list("alerts")

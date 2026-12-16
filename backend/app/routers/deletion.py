@@ -125,11 +125,17 @@ def delete_driver_permanently(
     name = d.full_name
     samples = _delete_face_data(db, d)
     logins = db.execute(delete(User).where(User.driver_id == driver_id)).rowcount or 0
+    # the licence and national ID (photos and numbers) and who looked at them: always erased
+    from backend.app.models import CarAssignment, DocumentAccess, DriverDocument
+    db.execute(delete(DriverDocument).where(DriverDocument.driver_id == driver_id))
+    db.execute(delete(DocumentAccess).where(DocumentAccess.driver_id == driver_id))
+    db.execute(delete(CarAssignment).where(CarAssignment.driver_id == driver_id))
 
     if mode == "anonymize":
         d.full_name = f"Deleted driver {str(driver_id)[:4]}"
         d.email = None
         d.is_active = False
+        d.detection_settings = None
         # Their sessions keep the driver id, so the statistics keep their numbers;
         # other drivers' sessions only "looked like" them: forget that.
         db.execute(update(MonitoringSession)

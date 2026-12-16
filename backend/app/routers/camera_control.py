@@ -179,8 +179,13 @@ def _with_cars(db: Session, user: User, state: MySessionState) -> MySessionState
         .order_by(MonitoringSession.started_at.desc())
         .limit(1)
     )
-    if not state.cars and not state.camera_busy:
-        state.message = "You have no car yet. Ask the admin to assign you a car, then press Start."
+    from backend.app.routers.documents import licence_problem
+    problem = licence_problem(db, user.driver_id)
+    if problem:
+        state.blocked_reason = state.message = problem
+    elif not state.cars and not state.camera_busy:
+        state.blocked_reason = state.message = \
+            "You have no car yet. Ask the admin to assign you a car, then press Start."
     return state
 
 
@@ -232,6 +237,10 @@ def start_my_session(db: Session = Depends(get_db), current_user: User = Depends
             raise HTTPException(status_code=409, detail=state.message)
         if state.camera_busy:
             raise HTTPException(status_code=409, detail=state.message)
+        from backend.app.routers.documents import licence_problem
+        problem = licence_problem(db, current_user.driver_id)
+        if problem:
+            raise HTTPException(status_code=409, detail=problem)
         driver = db.get(Driver, current_user.driver_id)
         camera.pending = {"action": "start", "driver_id": driver.driver_id,
                           "driver_name": driver.full_name, "session_id": None,

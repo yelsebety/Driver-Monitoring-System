@@ -836,6 +836,31 @@ Files: `backend/app/routers/cars.py`, `backend/app/driver_settings.py`, `backend
 
 `GET /me/session` also returns `cars` (the cars the driver may choose) and `last_car_id` while idle. Sessions (`SessionRead`, `GET /sessions`, `/live/state`, statistics) carry `car_id` and `car_label`.
 
+## 11g. Driver Documents, Alerts, Phone Address
+
+Files: `backend/app/routers/documents.py`, `backend/app/routers/alerts.py`, `backend/app/crypto.py`, `backend/app/national_id.py`, `backend/phone_proxy.py`
+
+| Method | Path | Who | What |
+|---|---|---|---|
+| GET | `/me/documents` | driver | My documents: status, masked number, expiry, `validity`, `days_left`, `message` |
+| PUT | `/me/documents/{licence\|national_id}` | driver | Form: `file` (JPG/PNG ≤ 8 MB), `number`, `expires_on` (licence). Goes back to `pending` |
+| GET | `/me/documents/{kind}/photo` | driver | My own photo |
+| GET | `/me/licence` | driver | `state` (missing/pending/rejected/expired/expiring/valid), `days_left`, `message`, `blocks_start` |
+| GET | `/drivers/{id}/documents` | admin, observer | Masked numbers, no photos |
+| GET | `/documents/overview` | admin, observer | Every driver's licence status and ID status |
+| GET | `/drivers/{id}/photo` | admin, observer | The driver's account picture |
+| GET | `/drivers/{id}/documents/{kind}/number` | admin | The full number (logged) |
+| GET | `/drivers/{id}/documents/{kind}/photo` | admin | The photo (logged) |
+| POST | `/drivers/{id}/documents/{kind}/review` | admin | `{"decision": "approve"\|"reject", "reason"}`; reject needs a reason |
+| GET | `/documents/access-log` | admin | Uploads, views, approvals, newest first |
+| GET | `/alerts` | admin, observer | `counts` per level and `items` (level, kind, driver, title, detail) |
+
+Starting a session (`/ws/camera`, `POST /me/session/start`) is refused with a message while the driver has no approved licence or it has expired; `GET /me/session` gives that message in `blocked_reason`. `config.yaml` → `documents.require_licence: false` keeps only the "expired" rule.
+
+Scores (`/leaderboard`, `/me/rank`, statistics) have a `trend`: the mean of the last 3 scored sessions minus the 3 before (needs 4).
+
+**Phone address:** `python start_system.py --phone` runs `backend/phone_proxy.py` on `https://<LAN address>:8443` with a self-signed certificate (`data/https/`, not in Git). It passes pages to the dashboard and `/dms-api/ws/...` to the API's camera WebSocket; `dms_camera.js` uses that path when the page is opened over https.
+
 ## 12. General and Health Endpoints
 
 Router: `backend/app/main.py`

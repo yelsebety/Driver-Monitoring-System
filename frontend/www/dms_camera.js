@@ -140,23 +140,34 @@
     setTimeout(function () { if (!cam) showBox(false); }, 6000);
   }
 
+  // Opened through the phone address (https://<computer>:8443, start_system.py --phone):
+  // the camera connection goes through the same address, under /dms-api
+  // (backend/phone_proxy.py passes it on to the API). On the computer itself: as given.
+  function wsAddress(url) {
+    if (window.location.protocol !== "https:") return url;
+    var path = url.replace(/^wss?:\/\/[^\/]+/, "");
+    return "wss://" + window.location.host + "/dms-api" + path;
+  }
+
   function start(cfg) {
     if (cam) return;
     var input = cfg.input;
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      tell(input, { type: "error", message: "This browser cannot open the camera. Use Chrome or Edge, " +
-                                            "and open the dashboard at http://127.0.0.1:3838." });
+      tell(input, { type: "error", message: "This browser cannot open the camera here. On this computer open " +
+                                            "http://127.0.0.1:3838; on a phone start the system with " +
+                                            "python start_system.py --phone and open the https address it shows." });
       return;
     }
     showBox(true);
     setStatus("Opening the camera... allow it when the browser asks.", "#555");
-    navigator.mediaDevices.getUserMedia({ video: { width: W, height: H }, audio: false })
+    // facingMode "user": on a phone, the front camera (the one that sees the driver)
+    navigator.mediaDevices.getUserMedia({ video: { width: W, height: H, facingMode: "user" }, audio: false })
       .then(function (stream) {
         var video = el("dms-cam-video");
         video.srcObject = stream; video.play();
         var grab = document.createElement("canvas"); grab.width = W; grab.height = H;
         cam = { stream: stream, grab: grab, waiting: false, lastSent: 0, input: input, last: null };
-        var ws = new WebSocket(cfg.ws_url);
+        var ws = new WebSocket(wsAddress(cfg.ws_url));
         ws.binaryType = "arraybuffer";
         cam.ws = ws;
         ws.onmessage = function (ev) {

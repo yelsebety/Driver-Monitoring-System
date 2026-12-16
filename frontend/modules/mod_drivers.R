@@ -1,7 +1,9 @@
 # Drivers pages of the dashboard (data comes from the FastAPI backend, not CSV files)
 #
-#   "Drivers" tab          - every registered driver, with sessions and last session.
-#                            Click a driver to open their dashboard.
+#   "Drivers" tab          - every registered driver, with sessions, last session and
+#                            licence status. Click a driver to see their card: picture,
+#                            licence (how long it is still valid) and national ID
+#                            (frontend/modules/mod_documents.R), and to open their dashboard.
 #   "Driver Dashboard" tab - ONE driver: totals, behavior chart, trend across
 #                            sessions, session history, and one session's events.
 #
@@ -38,7 +40,8 @@ drivers_list_ui <- function(id) {
       column(2, actionButton(ns("refresh"), "Refresh"))
     ),
     DTOutput(ns("drivers_table")),
-    helpText("Click a driver to open their dashboard.")
+    helpText("Click a driver to see their picture, licence and national ID."),
+    driver_card_ui(ns("card"))
   )
 }
 
@@ -80,7 +83,8 @@ dashboard_body_ui <- function(ns) {
 # Server
 # ---------------------------------------------------------------------------
 # parent_session + tabs_id let a click in the Drivers tab switch to the dashboard tab
-drivers_server <- function(id, parent_session, tabs_id = "main_tabs") {
+# wanted: an optional reactiveVal(driver_id) - "open this driver's dashboard" (Alerts tab)
+drivers_server <- function(id, parent_session, tabs_id = "main_tabs", is_admin = FALSE, wanted = NULL) {
   moduleServer(id, function(input, output, session) {
 
     # Check the API every 10 s. api_up only changes when the API goes up or down,
@@ -114,6 +118,20 @@ drivers_server <- function(id, parent_session, tabs_id = "main_tabs") {
       drivers$driving_time <- vapply(drivers$total_driving_seconds, format_duration, character(1))
       last <- parse_api_time(drivers$last_session_at)
       drivers$last_session <- ifelse(is.na(last), NA, format(last, "%Y-%m-%d %H:%M"))
+      # the licence of each driver (one request for all)
+      docs <- tryCatch(api_documents_overview(include_inactive = TRUE), error = function(e) list())
+      lic <- setNames(lapply(docs, function(x) x$licence), vapply(docs, function(x) x$driver_id, ""))
+      drivers$licence_state <- vapply(drivers$driver_id, function(i)
+        if (is.null(lic[[i]])) "missing" else lic[[i]]$state, character(1))
+      drivers$licence_text <- vapply(drivers$driver_id, function(i) {
+        l <- lic[[i]]
+        if (is.null(l)) return("Not uploaded")
+        switch(l$state,
+          valid = paste("Valid,", sub("^Valid: expires in ", "", sub(" \\(.*$", "", l$message)), "left"),
+          expiring = paste("Expires in", if (l$days_left == 0) "0 days (today)" else paste(l$days_left, "days")),
+          expired = paste("EXPIRED", -l$days_left, "days ago"),
+          pending = "Waiting for approval", rejected = "Rejected", missing = "Not uploaded", l$state)
+      }, character(1))
       drivers
     })
 
@@ -125,12 +143,17 @@ drivers_server <- function(id, parent_session, tabs_id = "main_tabs") {
         Sessions = d$sessions,
         `Driving time` = d$driving_time,
         `Last session` = d$last_session,
+        Licence = d$licence_text,
         Email = d$email,
-        `Driver ID` = d$driver_id,
         check.names = FALSE
       )
+      colors <- c(valid = "#16a34a", expiring = "#f59e0b", expired = "#e11d48", pending = "#3b82f6",
+                  rejected = "#e11d48", missing = "#94a3b8")
       datatable(shown, rownames = FALSE, selection = "single",
-                options = list(dom = "t", pageLength = 50))
+                options = list(dom = "t", pageLength = 50)) |>
+        formatStyle("Licence", fontWeight = "bold",
+                    color = styleEqual(shown$Licence[!duplicated(shown$Licence)],
+                                       unname(colors[d$licence_state[!duplicated(shown$Licence)]])))
     })
 
     # All drivers (also deactivated ones) can be opened in the dashboard
@@ -145,18 +168,25 @@ drivers_server <- function(id, parent_session, tabs_id = "main_tabs") {
       d <- all_drivers()
       req(d, nrow(d) > 0)
       choices <- setNames(d$driver_id, d$full_name)
-      selected <- if (isTruthy(input$driver) && input$driver %in% d$driver_id) input$driver else d$driver_id[1]
+      want <- if (is.null(wanted)) NULL else wanted()
+      selected <- if (isTruthy(want) && want %in% d$driver_id) want
+                  else if (isTruthy(input$driver) && input$driver %in% d$driver_id) input$driver
+                  else d$driver_id[1]
       updateSelectInput(session, "driver", choices = choices, selected = selected)
     })
 
-    # Click a driver -> open their dashboard
-    observeEvent(input$drivers_table_rows_selected, {
+    # Click a driver -> their card (picture, licence, national ID) below the table
+    chosen <- reactive({
       d <- drivers_overview()
       row <- input$drivers_table_rows_selected
-      req(row, nrow(d) >= row)
-      updateSelectInput(session, "driver", selected = d$driver_id[row])
-      updateTabsetPanel(parent_session, tabs_id, selected = "driver_dashboard")
+      if (is.null(row) || is.null(d) || row > nrow(d)) return(NULL)
+      d[row, , drop = FALSE]
     })
+    open_dashboard <- function(driver_id) {
+      updateSelectInput(session, "driver", selected = driver_id)
+      updateTabsetPanel(parent_session, tabs_id, selected = "driver_dashboard")
+    }
+    driver_card_server("card", chosen, is_admin = is_admin, open_dashboard = open_dashboard)
 
     # ---------- Driver Dashboard tab ----------
     stats <- reactive({

@@ -49,3 +49,8 @@ api:
   enabled: true                 # also save sessions in the database (CSV is always written)
   url: http://127.0.0.1:8000    # where FastAPI (uvicorn) runs
   batch_seconds: 3.0            # send the waiting events every 3 seconds
+
+documents:
+  require_licence: true        # a driver needs an APPROVED, not expired licence to start a session
+                               # (false: only an expired licence stops them)
+  expiring_days: 30            # "expiring soon" (orange) this many days before the expiry date

@@ -76,11 +76,20 @@ leaderboard_server <- function(id) {
         Score = fmt(d$mean),
         `95% CI` = ifelse(is.na(d$ci_low), "-", paste0(fmt(d$ci_low), " - ", fmt(d$ci_high))),
         `Scored sessions` = d$scored_sessions,
+        # last 3 sessions minus the 3 before (needs 4 scored sessions)
+        Trend = utf8(ifelse(is.na(d$trend), "-",
+                       ifelse(d$trend >= 3, paste("\u25B2", sprintf("%+.0f", d$trend)),
+                              ifelse(d$trend <= -3, paste("\u25BC", sprintf("%+.0f", d$trend)),
+                                     paste("\u25B6", sprintf("%+.0f", d$trend)))))),
         check.names = FALSE
       )
+      trend_color <- ifelse(is.na(d$trend), "#999", ifelse(d$trend >= 3, "#16a34a",
+                            ifelse(d$trend <= -3, "#e11d48", "#999")))
+      first <- !duplicated(shown$Trend)
       datatable(shown, rownames = FALSE, selection = "none",
                 options = list(dom = "t", pageLength = 50, ordering = FALSE)) |>
-        formatStyle("Rank", color = styleEqual("not ranked", "#999"))
+        formatStyle("Rank", color = styleEqual("not ranked", "#999")) |>
+        formatStyle("Trend", color = styleEqual(shown$Trend[first], trend_color[first]), fontWeight = "bold")
     })
 
     output$ci_plot <- renderPlot({

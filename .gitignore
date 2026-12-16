@@ -22,3 +22,5 @@ models/test-images/
 .pytest_cache/
 .coverage
 htmlcov/
+# The phone address certificate and its private key (made by start_system.py --phone)
+/data/https/

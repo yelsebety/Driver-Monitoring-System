@@ -1,12 +1,13 @@
 """SQLAlchemy models matching the existing Neon PostgreSQL schema."""
 
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 
 from sqlalchemy import (
     BigInteger,
     Boolean,
     CheckConstraint,
+    Date,
     DateTime,
     Float,
     ForeignKey,
@@ -522,4 +523,79 @@ class CarAssignment(Base):
 
     __table_args__ = (
         Index("idx_car_assignments_driver", "driver_id"),
+    )
+
+
+
+# ---------------------------------------------------------
+# 8. THE DRIVER'S DOCUMENTS: driving licence and national ID
+# ---------------------------------------------------------
+class DriverDocument(Base):
+    """One document of a driver: the driver uploads it, the admin approves it.
+
+    The number and the photo are stored ENCRYPTED (backend/app/crypto.py): a copy
+    of the database alone shows neither. number_masked ("2990******0021") is what
+    observers see; only the admin can see the full number and the photo, and every
+    time they do it is written in document_access_log.
+    One row per driver and kind: a new upload replaces the old one."""
+
+    __tablename__ = "driver_documents"
+
+    document_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=func.gen_random_uuid()
+    )
+    driver_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("drivers.driver_id", ondelete="CASCADE"), nullable=False
+    )
+    kind: Mapped[str] = mapped_column(String(20), nullable=False)        # licence / national_id
+
+    number_encrypted: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    number_masked: Mapped[str] = mapped_column(String(40), nullable=False)
+    expires_on: Mapped[date | None] = mapped_column(Date)                 # licence only
+
+    photo_encrypted: Mapped[bytes] = deferred(mapped_column(LargeBinary, nullable=False))
+
+    # pending -> approved / rejected (by an admin)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, server_default="pending")
+    reject_reason: Mapped[str | None] = mapped_column(Text)
+
+    uploaded_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    reviewed_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.user_id", ondelete="SET NULL")
+    )
+
+    __table_args__ = (
+        CheckConstraint("kind IN ('licence', 'national_id')", name="valid_document_kind"),
+        CheckConstraint("status IN ('pending', 'approved', 'rejected')", name="valid_document_status"),
+        CheckConstraint("kind = 'national_id' OR expires_on IS NOT NULL", name="licence_has_expiry"),
+        Index("uq_driver_documents_driver_kind", "driver_id", "kind", unique=True),
+    )
+
+
+class DocumentAccess(Base):
+    """Who looked at / decided on a document, and when (the admin can read it)."""
+
+    __tablename__ = "document_access_log"
+
+    log_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    driver_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("drivers.driver_id", ondelete="CASCADE")
+    )
+    kind: Mapped[str] = mapped_column(String(20), nullable=False)
+    # upload / view_number / view_photo / approve / reject
+    action: Mapped[str] = mapped_column(String(20), nullable=False)
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.user_id", ondelete="SET NULL")
+    )
+    at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint("action IN ('upload', 'view_number', 'view_photo', 'approve', 'reject')",
+                        name="valid_document_action"),
+        Index("idx_document_access_at", "at"),
     )

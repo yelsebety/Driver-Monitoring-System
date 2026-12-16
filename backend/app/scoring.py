@@ -78,10 +78,22 @@ def session_score(counts: dict[str, int], status: str = "completed",
     return round(max(0.0, 100.0 * (1.0 - penalty)), 1)
 
 
-def summarize(scores: list[float]) -> dict:
-    """Mean, standard deviation and 95% CI of some session scores."""
+def score_trend(scores: list[float]) -> float | None:
+    """Is the driver getting better? The mean of their last (up to 3) session scores
+    minus the mean of the (up to 3) sessions before them. Needs 4 scored sessions.
+    scores: oldest first. +8 = 8 points better lately, -12 = 12 points worse."""
     n = len(scores)
-    out = {"scored_sessions": n, "mean": None, "sd": None, "ci_low": None, "ci_high": None}
+    if n < 4:
+        return None
+    k = min(3, n // 2)
+    return round(statistics.fmean(scores[-k:]) - statistics.fmean(scores[-2 * k:-k]), 1)
+
+
+def summarize(scores: list[float]) -> dict:
+    """Mean, standard deviation, 95% CI and trend of some session scores (oldest first)."""
+    n = len(scores)
+    out = {"scored_sessions": n, "mean": None, "sd": None, "ci_low": None, "ci_high": None,
+           "trend": score_trend(scores)}
     if n == 0:
         return out
     mean = statistics.fmean(scores)

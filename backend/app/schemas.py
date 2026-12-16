@@ -209,6 +209,7 @@ class ScoreSummary(BaseModel):
     sd: float | None = None
     ci_low: float | None = None
     ci_high: float | None = None
+    trend: float | None = None            # last 3 sessions minus the 3 before (scoring.score_trend)
 
 
 class DriverStatistics(BaseModel):
@@ -413,6 +414,7 @@ class MySessionState(BaseModel):
     message: str
     cars: list["MyCar"] = []             # the cars this driver may choose at Start
     last_car_id: uuid.UUID | None = None # the car of their last session (chosen first)
+    blocked_reason: str | None = None    # why Start is not possible (licence, no car)
 
 
 class CameraStatus(BaseModel):
