@@ -97,35 +97,18 @@ def login(
 # CURRENT AUTHENTICATED USER
 # ---------------------------------------------------------
 
-def get_current_user(
-    credentials: HTTPAuthorizationCredentials = Depends(
-        bearer_scheme
-    ),
-    db: Session = Depends(get_db),
-) -> User:
-    """Validate the JWT and retrieve the current user from Neon."""
-
-    credentials_exception = HTTPException(
-        status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Invalid or expired authentication token",
-        headers={"WWW-Authenticate": "Bearer"},
-    )
-
+def user_from_token(token: str, db: Session) -> User | None:
+    """The active user a login token belongs to, or None (bad / expired token,
+    deactivated account). Also used by the camera WebSocket (live_camera.py)."""
     try:
-        token = credentials.credentials
-
         payload = decode_access_token(token)
-
         user_id = payload.get("sub")
-
         if not user_id:
-            raise credentials_exception
-
+            return None
         # Convert the JWT subject into a UUID.
         user_uuid = UUID(user_id)
-
-    except (InvalidTokenError, ValueError, TypeError):
-        raise credentials_exception
+    except (InvalidTokenError, ValueError, TypeError, AttributeError):
+        return None
 
     # Always retrieve the latest account information from Neon: the account and
     # (for a driver login) whether the driver profile is active, in ONE query.
@@ -136,14 +119,30 @@ def get_current_user(
     ).first()
 
     if row is None:
-        raise credentials_exception
+        return None
     user, driver_is_active = row
     if not user.is_active or (user.role == "driver" and not driver_is_active):
-        raise credentials_exception
-
+        return None
     if user.role not in ROLES:
-        raise credentials_exception
+        return None
+    return user
 
+
+def get_current_user(
+    credentials: HTTPAuthorizationCredentials = Depends(
+        bearer_scheme
+    ),
+    db: Session = Depends(get_db),
+) -> User:
+    """Validate the JWT and retrieve the current user from Neon."""
+
+    user = user_from_token(credentials.credentials, db)
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired authentication token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
     return user
 
 

@@ -688,3 +688,186 @@ def test_a_deactivated_driver_login_is_refused(client, admin):
     assert client.get("/auth/me", headers=me).status_code == 200
     client.delete(f"/drivers/{d['driver_id']}", headers=admin)      # deactivates the profile
     assert client.get("/auth/me", headers=me).status_code == 401
+
+
+# ---------------------------------------------------------------- the camera in My dashboard
+
+class _FakeProcessor:
+    """Stands in for backend/core/frame_processor.py: 'Normal' frames, then what
+    the test asks for (a verification, the end of the session)."""
+    script = {}
+
+    def __init__(self, models, driver_id, driver_name, embeddings=None):
+        self.n = 0
+        self.verifier = object()            # "the face is being checked"
+        self.not_responding = type("W", (), {"seconds": 25})()
+
+    def process(self, frame):
+        self.n += 1
+        out = {"end": None, "verification": None, "emergency": False, "state": "Normal",
+               "behavior": "Normal", "reason": "Attentive", "ear": 0.3, "head_pose": "Forward",
+               "confidence": 1.0, "face_found": True, "seconds_without_face": None, "boxes": [],
+               "mouth": None, "play": None, "emergency_banner": False,
+               "verification_status": "pending", "frame_size": [64, 48]}
+        out.update(self.script.get(self.n, {}))
+        out["row"] = dict(behavior=out["behavior"], ear=out["ear"], head_pose=out["head_pose"],
+                          confidence=out["confidence"], alert=out["behavior"] != "Normal")
+        return out
+
+    def calibrate(self):
+        pass
+
+
+@pytest.fixture
+def live(monkeypatch, tmp_path, client):
+    """The camera WebSocket with stand-in models; CSV backups go to a temporary folder."""
+    import cv2
+    import numpy as np
+    from backend.app import live_camera
+    from backend.core import frame_processor
+    from backend.storage import csv_logger
+
+    camera_control.reset_camera_state()
+    monkeypatch.setattr(live_camera, "get_models", lambda: type("M", (), {"face_recognizer": None})())
+    monkeypatch.setattr(frame_processor, "FrameProcessor", _FakeProcessor)
+    monkeypatch.setattr(csv_logger, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(live_camera, "SAVE_EVERY_SECONDS", 0.2)
+    _FakeProcessor.script = {}
+    ok, jpeg = cv2.imencode(".jpg", np.zeros((48, 64, 3), dtype=np.uint8))
+    return jpeg.tobytes()
+
+
+def _token(headers):
+    return headers["Authorization"].split()[1]
+
+
+def _connect(client, headers):
+    return client.websocket_connect(f"/ws/camera?token={_token(headers)}")
+
+
+def _until(ws, kind):
+    while True:
+        msg = ws.receive_json()
+        if msg["type"] == kind:
+            return msg
+
+
+def test_dashboard_camera_records_a_session(client, admin, drivers_with_logins, live):
+    import time
+    me, d1 = drivers_with_logins["d1_login"], drivers_with_logins["d1"]
+    _FakeProcessor.script = {3: {"behavior": "Drowsy", "state": "Drowsy", "play": "drowsy.wav"},
+                             4: {"verification": {"status": "verified", "observed_driver_id": None,
+                                                  "score": 0.8}}}
+    with _connect(client, me) as ws:
+        started = _until(ws, "started")
+        code = started["session_code"]
+        state = client.get("/me/session", headers=me).json()
+        assert state["state"] == "running" and state["session"]["session_code"] == code
+        live_state = client.get("/live/state", headers=admin).json()
+        assert live_state["camera_online"] is True and live_state["session_code"] == code
+        results = []
+        for _ in range(6):
+            ws.send_bytes(live)
+            results.append(_until(ws, "result"))
+            time.sleep(0.05)
+        assert results[2]["behavior"] == "Drowsy" and results[2]["play"] == "drowsy.wav"
+        ws.send_json({"type": "stop"})
+        ended = _until(ws, "ended")
+    assert ended["reason"] == "manual_stop"
+    s = client.get(f"/sessions/{started_session_id(client, admin, code)}", headers=admin).json()
+    assert s["status"] == "completed" and s["termination_reason"] == "manual_stop"
+    assert s["verification_status"] == "verified" and s["driver_id"] == d1["driver_id"]
+    events = client.get(f"/sessions/{s['session_id']}/events", headers=admin).json()
+    assert [e["behavior"] for e in events].count("Drowsy") == 1 and len(events) >= 2
+    assert client.get("/me/session", headers=me).json()["state"] == "idle"
+
+
+def started_session_id(client, admin, code):
+    rows = client.get("/sessions", headers=admin, params={"limit": 50}).json()
+    rows = rows["items"] if isinstance(rows, dict) else rows
+    return next(r["session_id"] for r in rows if r["session_code"] == code)
+
+
+def test_dashboard_camera_end_button_and_auto_end(client, admin, drivers_with_logins, live):
+    me = drivers_with_logins["d2_login"]
+    # End button (REST) while the camera sends frames
+    with _connect(client, me) as ws:
+        code = _until(ws, "started")["session_code"]
+        ws.send_bytes(live)
+        _until(ws, "result")
+        assert client.post("/me/session/stop", headers=me).status_code == 202
+        ws.send_bytes(live)
+        assert _until(ws, "ended")["reason"] == "manual_stop"
+    # nobody in the seat for 15 s (the processor says so)
+    _FakeProcessor.script = {2: {"end": "face_missing_timeout"}}
+    with _connect(client, me) as ws:
+        code2 = _until(ws, "started")["session_code"]
+        ws.send_bytes(live)
+        _until(ws, "result")
+        ws.send_bytes(live)
+        assert _until(ws, "ended")["reason"] == "face_missing_timeout"
+    assert code2 != code
+    s = client.get(f"/sessions/{started_session_id(client, admin, code2)}", headers=admin).json()
+    assert s["termination_reason"] == "face_missing_timeout" and s["status"] == "completed"
+
+
+def test_dashboard_camera_closed_page_and_rules(client, admin, drivers_with_logins, live):
+    me, other = drivers_with_logins["d1_login"], drivers_with_logins["d2_login"]
+    # staff and bad tokens cannot open the camera
+    with _connect(client, admin) as ws:
+        assert ws.receive_json()["type"] == "error"
+    with client.websocket_connect("/ws/camera?token=nonsense") as ws:
+        assert ws.receive_json()["type"] == "error"
+    # one session at a time; closing the page ends it as a camera failure
+    with _connect(client, me) as ws:
+        code = _until(ws, "started")["session_code"]
+        with _connect(client, other) as ws2:
+            assert "Another driver" in ws2.receive_json()["message"]
+        ws.send_bytes(live)
+        _until(ws, "result")
+    import time
+    for _ in range(50):
+        s = client.get(f"/sessions/{started_session_id(client, admin, code)}", headers=admin).json()
+        if s["status"] != "running":
+            break
+        time.sleep(0.1)
+    assert s["status"] == "interrupted" and s["termination_reason"] == "camera_failure"
+    assert client.get("/live/state", headers=admin).json()["camera_online"] is False
+
+
+def test_dashboard_camera_not_responding_calls_for_help(client, admin, live):
+    d = new_driver(client, admin, "Sleepy Driver")         # no earlier call of this driver
+    email = f"sleepy.{uuid.uuid4().hex[:6]}@start.example"
+    client.post("/users", headers=admin, json={"email": email, "password": "driver-pass-1",
+                                               "role": "driver", "driver_id": d["driver_id"]})
+    me = login(client, email, "driver-pass-1")
+    _FakeProcessor.script = {2: {"emergency": True, "play": "not_responding.wav",
+                                 "emergency_banner": True}}
+    with _connect(client, me) as ws:
+        code = _until(ws, "started")["session_code"]
+        ws.send_bytes(live)
+        _until(ws, "result")
+        ws.send_bytes(live)
+        assert _until(ws, "result")["play"] == "not_responding.wav"
+        ws.send_json({"type": "stop"})
+        _until(ws, "ended")
+    calls = client.get("/emergencies", headers=admin, params={"status": "all"}).json()
+    assert any(c["kind"] == "not_responding" and c["session_code"] == code and c["source"] == "automatic"
+               for c in calls)
+
+
+def test_an_abandoned_session_ends_at_its_last_event(client, cam, admin, drivers_with_logins):
+    """S47: the camera closed without ending the session; days later End closed it.
+    It must end at its last event, not 'now' (it showed 47 hours)."""
+    me = drivers_with_logins["d2_login"]
+    cam.poll()
+    client.post("/me/session/start", headers=me)
+    s = cam.start(cam.poll())
+    started = datetime.fromisoformat(s["started_at"])
+    client.post(f"/sessions/{s['session_id']}/events", headers=CAMERA, json={"events": [
+        {"timestamp": (started + timedelta(seconds=i)).isoformat(), "behavior": "Normal"}
+        for i in range(0, 300, 5)]})                           # 5 minutes of driving
+    camera_control.reset_camera_state()                        # camera gone
+    client.post("/me/session/stop", headers=me)
+    closed = client.get(f"/sessions/{s['session_id']}", headers=admin).json()
+    assert closed["status"] == "interrupted" and closed["duration_seconds"] == 295

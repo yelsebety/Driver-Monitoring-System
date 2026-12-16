@@ -18,15 +18,19 @@ A driver logs in to the dashboard and presses **Start session**. The camera then
 - Gives visual alerts and **spoken alerts** for each behavior ("Wake up! Wake up!", "Put the phone down", ...), or beeps.
 - Records a behavior event about once per second, and immediately when the behavior changes.
 
-### Driver Sessions (Start / End)
-- The camera program waits until a driver logs in and presses **Start session** in *My dashboard*.
-- The session is saved for the logged-in driver from the first second.
+### Driver Sessions (Start / End) and the camera in My dashboard
+- The camera is **built into the driver's page**: the driver logs in and presses **Start session** in *My dashboard*, the browser asks to use the webcam, and the live video appears in the page with the detected behavior, the object boxes and the spoken alerts.
+- The browser sends the pictures (about 10 per second) to the API over a WebSocket; the API runs the models and the rules and sends back the result (`backend/app/live_camera.py`, `backend/core/frame_processor.py`). No separate camera window is needed.
+- The session is saved for the logged-in driver from the first second (CSV backup in `data/sessions` and the database).
 - A session ends when:
   - the driver presses **End session**,
   - nobody is in front of the camera for **15 seconds**, or
   - **another enrolled driver** is seen in the seat for **10 seconds** in a row (end reason `driver_changed`).
-- After a session ends, the camera waits for the next driver.
-- There is one camera, so one session runs at a time. Another driver's Start shows "The camera is busy".
+- Closing or reloading the page also ends the session (end reason `camera_failure`).
+- One session runs at a time. Another driver's Start shows "Another driver's session is running".
+- **Calibrate head position** under the video sets the current head position as "looking straight ahead".
+- The browser allows the camera only on `http://127.0.0.1` / `localhost` (or HTTPS), so open the dashboard on the computer that runs the system.
+- The old camera program with its own window (`backend/main.py`) still works for testing: `python start_system.py --camera-window`.
 
 ### Face Verification
 - Drivers are enrolled from photos in the Admin tab, with their recorded consent.
@@ -39,7 +43,7 @@ A driver logs in to the dashboard and presses **Start session**. The camera then
 
 ### Emergencies (SOS)
 - **SOS button** in *My dashboard*: Accident, Medical emergency, Fire, Robbery (silent alarm) or Other.
-- **S key** in the camera window sends an SOS.
+- While the camera runs, the page also says "Help has been requested." (never for the silent robbery alarm). In the old camera window, the **S key** sends an SOS.
 - **Driver not responding:** if the driver's eyes stay closed for 25 seconds despite the alerts, the camera asks for help automatically and announces it.
 - The alarm appears at the top of **every page** of admins and observers, with a short sound and the number to call. They mark it **Seen** (the driver sees that help is coming) and **Resolved**. The system never calls emergency numbers itself.
 - *Admin → Emergency history* lists every call.
@@ -66,24 +70,26 @@ The server enforces these rules: a driver can never read another driver's data, 
 
 The system has three programs that talk to each other only through the FastAPI backend:
 
-1. **Camera program** (`backend/main.py`): reads the camera, detects behaviors, checks the face, and sends sessions and events to the API. It asks the API about once a second whether a driver pressed Start or End.
-2. **FastAPI backend** (`backend/app/`): logins, roles, drivers, sessions, events, face embeddings, scores and the Start / End requests.
+1. **The camera in My dashboard** (`frontend/www/dms_camera.js`): the driver's browser opens the webcam and sends the pictures to the API over a WebSocket.
+2. **FastAPI backend** (`backend/app/`): logins, roles, drivers, sessions, events, face embeddings, scores, and the detection itself (`backend/app/live_camera.py` runs `backend/core/frame_processor.py`: MediaPipe, YOLOv8s, YuNet + SFace and the behavior rules).
 3. **R Shiny dashboard** (`frontend/`): every page of the web interface.
 
 ```text
-   Driver's browser                  Admin / observer browser
-   (My dashboard: Start / End)       (Live Monitor, statistics, Admin)
-              \                         /
-               v                       v
-             R Shiny dashboard (frontend/)
-                          |
-                          | HTTP (JWT login token)
-                          v
-               FastAPI backend (backend/app/)  <---- HTTP (camera key) ----  Camera program
-                          |                                                  (backend/main.py)
-                          | SQLAlchemy                                       - behavior detection
-                          v                                                  - face verification
-              PostgreSQL + pgvector (Neon)                                   - CSV backup copy
+   Driver's browser (My dashboard)          Admin / observer browser
+   Start / End + the webcam video           (Live Monitor, statistics, Admin)
+        |               \                         /
+        |                v                       v
+        |              R Shiny dashboard (frontend/)
+        |                           |
+        | WebSocket: camera         | HTTP (JWT login token)
+        | pictures -> results       v
+        +------------------> FastAPI backend (backend/app/)
+                             - detection: live_camera.py + core/frame_processor.py
+                             - CSV backup copy (data/sessions)
+                                    |
+                                    | SQLAlchemy
+                                    v
+                       PostgreSQL + pgvector (Neon)
 ```
 
 ## Technology Stack
@@ -241,27 +247,28 @@ python start_system.py
 The launcher checks the environment, the `.env` file, the database, the model files and R, then starts:
 
 - the **FastAPI backend** at `http://127.0.0.1:8000`;
-- the **dashboard** at `http://127.0.0.1:3838`, which opens in your browser;
-- the **camera program**, which waits for a driver.
+- the **dashboard** at `http://127.0.0.1:3838`, which opens in your browser.
 
-**Ctrl + C** in the terminal stops all three.
+The API loads the detection models in the background (a few seconds). The camera opens in the driver's browser when they press **Start**.
+
+**Ctrl + C** in the terminal stops everything.
 
 | Option | What it does |
 |---|---|
-| `--no-camera` | Starts only the API and the dashboard |
-| `--driver "Name"` | For testing: starts one session right away for that driver, without the Start button |
+| `--camera-window` | Also starts the old camera program in its own window (testing) |
+| `--driver "Name"` | For testing: the camera window starts one session right away for that driver, without the Start button |
 | `--rscript "C:\...\Rscript.exe"` | Uses this R if it is not found automatically |
 
 ### A monitoring session, step by step
 
 1. The admin creates the driver and enrolls their face from photos (*Admin* → click the driver → *Enroll from photos*), then creates the driver's login in the same panel.
-2. The driver logs in and presses **Start session** in *My dashboard*. Within a few seconds the card shows **Face verified**.
+2. The driver logs in and presses **Start session** in *My dashboard* and allows the camera. The video appears, and within a few seconds the page shows **Face verified**.
 3. The driver drives. Risky behavior triggers an alert and is recorded.
 4. The driver presses **End session**. The session, its score and its rank appear in *My dashboard*.
 
 To watch a session live on the same computer, open a **second browser tab**, log in as admin or observer, and open **Live Monitor**. Each tab has its own login.
 
-In the camera window, **c** calibrates the head pose (look straight ahead), **s** sends an SOS, and **q** closes the camera program.
+Under the video, **Calibrate head position** sets "looking straight ahead". (In the old camera window: **c** calibrates, **s** sends an SOS, **q** closes it.)
 
 ## Statistics
 

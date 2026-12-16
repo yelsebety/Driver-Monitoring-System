@@ -39,6 +39,9 @@ library(DT)
 ROOT <- if (dir.exists("data/sessions")) getwd() else normalizePath("..")
 SESSIONS_DIR <- file.path(ROOT, "data", "sessions")
 OUTPUT_DIR <- file.path(ROOT, "analysis", "output")
+# The spoken alerts, played by the camera in My dashboard (dms-sounds/drowsy.wav, ...)
+if (dir.exists(file.path(ROOT, "sounds", "alerts")))
+  addResourcePath("dms-sounds", file.path(ROOT, "sounds", "alerts"))
 
 source(file.path(ROOT, "frontend", "utils", "data_loader.R"))
 source(file.path(ROOT, "frontend", "utils", "plots.R"))
@@ -117,6 +120,8 @@ ui <- fluidPage(
     .sos-btn { font-size: 22px; font-weight: bold; padding: 14px 28px; }
     .sos-kind { width: 100%; font-size: 18px; margin-bottom: 8px; padding: 12px; }
   ")),
+  # The camera in My dashboard (frontend/www/dms_camera.js)
+  tags$script(src = "dms_camera.js"),
   # Emergency banner buttons, and a short alarm sound when a NEW emergency appears
   tags$script(HTML("
     $(document).on('click', '.emergency-action', function() {
@@ -554,8 +559,9 @@ server <- function(input, output, session) {
       },
       waiting = line("#78909c", "\u25CB", strong("No session running. "),
                      "The camera is waiting for a driver to log in and press Start."),
-      offline = line("#c62828", "\u25CF", strong("Camera not connected. "),
-                     "Start the system with: python start_system.py"),
+      # the camera is in the driver's My dashboard: it is "connected" only while a session runs
+      offline = line("#78909c", "\u25CB", strong("No session running. "),
+                     "When a driver presses Start in My dashboard, the session appears here."),
       api_down = line("#c62828", "\u25CF", strong("API not reachable. "),
                       "Start the system with: python start_system.py")
     )

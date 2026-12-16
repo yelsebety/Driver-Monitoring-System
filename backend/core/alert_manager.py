@@ -11,6 +11,11 @@ VOICE MODE (default)
 BEEP MODE
     The original beeps (3 high beeps when drowsy, 2 for any distraction).
 
+BROWSER MODE (the camera in My dashboard)
+    Nothing is played here: the same timing rules decide WHICH clip should play,
+    and it is stored in .to_play ("drowsy.wav", "beep:Drowsy", ...) for the
+    browser to play. The server never needs a sound card.
+
 TIMING
     - The same message repeats every repeat_seconds while the behavior lasts
       (never before the clip has finished).
@@ -24,7 +29,10 @@ import time
 import wave
 from pathlib import Path
 
-import winsound  # Built-in Windows sound module (no external pip install needed)
+try:
+    import winsound  # Built-in Windows sound module (no external pip install needed)
+except ImportError:  # not Windows (e.g. a Linux server): only browser mode makes sound
+    winsound = None
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
@@ -62,8 +70,9 @@ class AlertManager:
         self._last_key = None
         self._quiet_until = -1e9                      # an announcement is playing until ...
         self._clip_seconds = {}                       # behavior -> length of its clip
+        self.to_play = None                           # browser mode: the clip to play now
 
-        if self.mode == "voice":
+        if self.mode in ("voice", "browser"):
             for behavior, name in CLIPS.items():
                 length = self._wav_length(self.voices_dir / name)
                 if length is not None:
@@ -74,6 +83,11 @@ class AlertManager:
                       "Make the clips with: python scripts/make_voice_alerts.py")
 
     # ------------------------------------------------------------------
+
+    def take_clip(self):
+        """Browser mode: the clip to play since the last call (or None)."""
+        clip, self.to_play = self.to_play, None
+        return clip
 
     def trigger(self, state, behavior=None):
         """state: Normal / Drowsy / Distracted (the classifier's state).
@@ -87,7 +101,7 @@ class AlertManager:
         if now < self._quiet_until:
             return False
 
-        if self.mode == "voice":
+        if self.mode in ("voice", "browser"):
             if not self._voice_due(key, now):
                 return False
         elif now - self._last_alert_time < self.cooldown_seconds:
@@ -115,6 +129,9 @@ class AlertManager:
     def _play(self, key):
         if not self.sound_enabled:
             return
+        if self.mode == "browser":
+            self.to_play = CLIPS[key] if key in self._clip_seconds else f"beep:{key}"
+            return
         try:
             if self.mode == "voice" and key in self._clip_seconds:
                 # SND_ASYNC: returns at once; a new clip stops the previous one
@@ -132,6 +149,10 @@ class AlertManager:
             return
         path = self.voices_dir / ANNOUNCEMENTS.get(name, "")
         length = self._wav_length(path) if name in ANNOUNCEMENTS else None
+        if self.mode == "browser":
+            self.to_play = ANNOUNCEMENTS[name] if length is not None else "beep:announce"
+            self._quiet_until = time.monotonic() + (length or 1.5) + 0.3
+            return
         try:
             if self.mode == "voice" and length is not None:
                 winsound.PlaySound(str(path), winsound.SND_FILENAME | winsound.SND_ASYNC)

@@ -795,6 +795,28 @@ Each number goes up when a row of that table is saved (counted automatically aft
 
 Why: the R dashboard does one thing at a time for **all** open tabs. Asking the online database every 1–3 seconds kept it busy all the time, so clicks waited minutes. Now every tab asks `/changes` once a second and loads the real data (emergencies, my session, Live Monitor) **only when the matching number changed**, plus a slow safety refresh (5–30 s).
 
+## 11e. The Camera in My Dashboard (WebSocket)
+
+Files: `backend/app/live_camera.py`, `backend/core/frame_processor.py`, `frontend/www/dms_camera.js`
+
+### WebSocket `/ws/camera?token=<driver login token>`
+
+The driver presses **Start** in My dashboard; the browser opens the webcam and this WebSocket. Browsers cannot send headers on a WebSocket, so the login token goes in the address. Only an active **driver** login is accepted; one session runs at a time.
+
+| Direction | Message | Meaning |
+|---|---|---|
+| API → browser | `{"type": "loading"}` | The models are loading (first Start only) |
+| API → browser | `{"type": "started", "session_code": "S37", "face_check": true}` | The session exists (database + `data/sessions/S37_events.csv`) |
+| browser → API | binary: one JPEG picture (640×480) | About 10 per second; the next one only after the answer |
+| API → browser | `{"type": "result", "behavior", "state", "reason", "ear", "head_pose", "confidence", "boxes", "mouth", "play", "verification_status", "seconds_without_face", "emergency_banner", "saved", ...}` | The detection result; `play` = the voice clip to play (`drowsy.wav`, ...) or `beep:<behavior>` |
+| browser → API | `{"type": "stop"}` / `{"type": "calibrate"}` / `{"type": "sos"}` | End / head straight ahead / say "Help has been requested." |
+| API → browser | `{"type": "ended", "reason": "manual_stop" \| "face_missing_timeout" \| "driver_changed", "message"}` | The session ended |
+| API → browser | `{"type": "error", "message"}` | Not a driver, another session running, or the session could not start |
+
+Rows are saved like the camera program saves them: one per second or at each change, to the CSV and to the database every 3 seconds; trailing "no face" rows are dropped when the session ends after 15 s without a face. The face check, the 25-second "driver not responding" alarm and the end reasons are the same. **End session** (`POST /me/session/stop`) also ends a running browser session. Closing the page ends it as `camera_failure`.
+
+While it runs, the camera counts as online for `/live/state`, `/camera/status`, `/me/session` and `/changes`. The API loads the models in the background when it starts (`DMS_PRELOAD_MODELS=0` turns that off; the tests do).
+
 ## 12. General and Health Endpoints
 
 Router: `backend/app/main.py`

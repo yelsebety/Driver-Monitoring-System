@@ -8,9 +8,11 @@
 # The charts and tables are the same as the staff's Driver Dashboard
 # (dashboard_body_ui / dashboard_body_server in mod_drivers.R).
 #
-# At the top: the Start / End buttons. Start asks the camera program to begin a
-# session for this driver; the camera then checks the face (verified, or flagged
-# for the admin). End stops it. The card reloads as soon as GET /changes says a
+# At the top: the Start / End buttons and THE CAMERA. Start opens the webcam in
+# this page (frontend/www/dms_camera.js): the browser sends the pictures to the
+# API, which detects the behavior, saves the session and checks the face
+# (verified, or flagged for the admin); the video with the boxes, the behavior
+# and the spoken alerts appear here. End stops it. The card reloads as soon as GET /changes says a
 # session or the camera changed (app.R asks that once a second), and every 15 s.
 #
 # Needs: frontend/R/api.R, mod_drivers.R, and from app.R: stat_card(),
@@ -21,6 +23,17 @@ my_dashboard_ui <- function(id) {
   tabPanel("My dashboard", value = "my_dashboard",
     br(),
     uiOutput(ns("session_card")),
+    # The camera: OUTSIDE the session card, so redrawing the card never stops it
+    div(id = "dms-cam-box", class = "card", style = "display:none; text-align:center",
+      tags$video(id = "dms-cam-video", autoplay = NA, muted = NA, playsinline = NA,
+                 style = "display:none"),
+      tags$canvas(id = "dms-cam-canvas", width = 640, height = 480,
+                  style = "width:100%; max-width:640px; border-radius:8px; background:#222"),
+      div(id = "dms-cam-status", style = "font-size:16px; margin:8px 0"),
+      actionButton(ns("calibrate"), "Calibrate head position", class = "btn-default btn-sm"),
+      span(style = "color:#999; font-size:12px; margin-left:8px",
+           "(look straight at the road, then press it)")
+    ),
     uiOutput(ns("sos_card")),
     uiOutput(ns("profile")),
     fluidRow(
@@ -89,7 +102,7 @@ my_dashboard_server <- function(id, versions = NULL) {
         actionButton(session$ns("end"), "Cancel", class = "btn-default btn-lg")
       } else {
         actionButton(session$ns("start"), "Start session", class = "btn-success btn-lg",
-                     disabled = if (!st$camera_online || st$camera_busy) NA else NULL)
+                     disabled = if (st$camera_busy) NA else NULL)
       }
       div(class = "card", style = paste0("border-left:6px solid ",
                                          if (running) "#2e7d32" else "#90a4ae"),
@@ -107,14 +120,29 @@ my_dashboard_server <- function(id, versions = NULL) {
       )
     })
 
+    # Start: the browser opens the camera and connects to the API with my login
     observeEvent(input$start, {
-      tryCatch(api_start_my_session(), error = function(e)
+      session$sendCustomMessage("dms_camera_start", list(
+        ws_url = paste0(sub("^http", "ws", api_base_url()), "/ws/camera?token=",
+                        utils::URLencode(api_get_token(), reserved = TRUE)),
+        input = session$ns("camera_event")))
+    })
+    # End: tell the camera, and the API too (works even if this page lost the camera)
+    observeEvent(input$end, {
+      session$sendCustomMessage("dms_camera_stop", list())
+      tryCatch(api_stop_my_session(), error = function(e)
         showNotification(conditionMessage(e), type = "error"))
       refresh_session()
     })
-    observeEvent(input$end, {
-      tryCatch(api_stop_my_session(), error = function(e)
-        showNotification(conditionMessage(e), type = "error"))
+    observeEvent(input$calibrate, {
+      session$sendCustomMessage("dms_camera_send", list(type = "calibrate"))
+    })
+    # What the camera page says back (started / ended / error)
+    observeEvent(input$camera_event, {
+      ev <- input$camera_event
+      if (identical(ev$type, "error")) showNotification(ev$message, type = "error", duration = 12)
+      if (identical(ev$type, "ended") && !identical(ev$reason, "manual_stop"))
+        showNotification(ev$message, type = "warning", duration = 12)
       refresh_session()
     })
 
@@ -181,6 +209,8 @@ my_dashboard_server <- function(id, versions = NULL) {
       removeModal()
       tryCatch({
         api_my_sos(kind)
+        # the camera page says "Help has been requested." (never for a silent robbery alarm)
+        if (kind != "robbery") session$sendCustomMessage("dms_camera_send", list(type = "sos"))
         showNotification(if (kind == "robbery") "Silent alarm sent." else
                            "Help requested. The control room has been alerted.",
                          type = if (kind == "robbery") "default" else "warning", duration = 8)
